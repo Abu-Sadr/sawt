@@ -1,0 +1,8 @@
+@import "tailwindcss";
+body{background:#0f1f24;color:#e8f0ee;font-family:system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button,select,.btn{min-height:44px;padding:0 12px;border-radius:8px;background:#1d353c;cursor:pointer}
+.on{background:#e3b65c;color:#0f1f24}
+input[type=range]{accent-color:#e3b65c}
+input[type=text],input[type=url],input[type=number],dialog select{background:#0f1f24;border:1px solid #3b5a62;border-radius:8px;padding:8px;width:100%}
+dialog{margin:auto;background:#1d353c;color:inherit;border-radius:12px;padding:16px;width:min(92vw,340px)}
+dialog::backdrop{background:#000a}
