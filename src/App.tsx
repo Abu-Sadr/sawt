@@ -365,7 +365,7 @@ export default function App() {
     const wake = () => {
       const active = act.current;
       if (document.visibilityState === 'hidden') {
-        if (active && active === v.current && !active.paused) switchMedia(S.current.direct ? d.current! : a.current!, true);
+        if (active && active === v.current && !active.paused) switchMedia(d.current!, true);
         else if (active && !active.paused) resume();
         return;
       }
@@ -473,7 +473,7 @@ export default function App() {
           const active = act.current;
           S.current.soundOnly = next;
           setSoundOnly(next);
-          if (active) switchMedia(next ? (S.current.direct ? d.current! : a.current!) : v.current!, !active.paused);
+          if (active) switchMedia(next ? d.current! : v.current!, !active.paused);
           else reload();
         }}>Только звук (фон)</button>
         <button onClick={() => { void v.current?.requestPictureInPicture?.().catch(() => setStatus('PiP недоступен')); }}>PiP</button>
