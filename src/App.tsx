@@ -39,7 +39,7 @@ export default function App() {
   const [selectedAudioTrack, setSelectedAudioTrack] = useState('-1');
   const a = useRef<HTMLAudioElement>(null), d = useRef<HTMLAudioElement>(null), v = useRef<HTMLVideoElement>(null);
   const act = useRef<HTMLMediaElement | null>(null), urls = useRef(new Map<string, string>()), token = useRef(0);
-  const positionReady = useRef(false);
+  const positionReady = useRef(false), playIntent = useRef(false);
   const linkDlg = useRef<HTMLDialogElement>(null), playlistDlg = useRef<HTMLDialogElement>(null);
   const S = useRef({ queue, cur, repeat, shuffle, direct, soundOnly, volume, dsp, playlists, activePlaylist, library });
   S.current = { queue, cur, repeat, shuffle, direct, soundOnly, volume, dsp, playlists, activePlaylist, library };
@@ -49,8 +49,52 @@ export default function App() {
     if (!el) return;
     if (el !== d.current && !init(el, S.current.dsp)) setStatus('Web Audio недоступно; воспроизведение напрямую.');
     resume();
-    el.play().catch(() => setStatus('Нажмите ▶, чтобы начать'));
+    el.play().catch(() => {
+      if (act.current === el) setStatus(document.hidden
+        ? 'Браузер заблокировал фоновое воспроизведение. Включите «Только звук» заранее или нажмите ▶.'
+        : 'Браузер заблокировал воспроизведение. Нажмите ▶, чтобы начать.');
+    });
   };
+
+  function switchMedia(target: HTMLMediaElement, play: boolean) {
+    const current = act.current;
+    if (!current || current === target) return;
+    const t = S.current.queue.find(x => x.id === S.current.cur);
+    const source = current.currentSrc || current.src;
+    if (!source || !t) return;
+    const at = current.currentTime;
+    const my = ++token.current;
+    positionReady.current = false;
+    playIntent.current = play;
+    act.current = null;
+    [a.current, d.current, v.current].forEach(media => {
+      if (!media) return;
+      media.onloadedmetadata = null;
+      media.pause();
+    });
+    setPlaying(false);
+    act.current = target;
+    target.volume = S.current.volume;
+    if (target === a.current && t.url) target.crossOrigin = 'anonymous'; else target.removeAttribute('crossorigin');
+    target.onloadedmetadata = () => {
+      if (my !== token.current) return;
+      target.currentTime = target.duration > 0 ? Math.min(at, target.duration) : at;
+      positionReady.current = true;
+      setTime([target.currentTime, target.duration || 0]);
+      if (target === v.current) updateAudioTracks();
+    };
+    target.src = source;
+    target.load();
+    if (play) {
+      if (target !== d.current && !init(target, S.current.dsp)) setStatus('Web Audio недоступно; воспроизведение напрямую.');
+      resume();
+      target.play().catch(() => {
+        if (act.current === target) setStatus(document.hidden
+          ? 'Браузер заблокировал фоновое воспроизведение. Включите «Только звук» заранее или нажмите ▶.'
+          : 'Браузер заблокировал воспроизведение. Нажмите ▶, чтобы начать.');
+      });
+    }
+  }
 
   function updateAudioTracks() {
     const tracks = tracksFor(v.current);
@@ -74,12 +118,13 @@ export default function App() {
     const my = ++token.current;
     positionReady.current = false;
     S.current.cur = id; setCur(id);
+    act.current = null;
+    playIntent.current = play;
     [a.current, d.current, v.current].forEach(media => {
       if (!media) return;
       media.onloadedmetadata = null;
       media.pause();
     });
-    act.current = null;
     setPlaying(false);
     let url = t.url ?? urls.current.get(id);
     if (!url) {
@@ -88,7 +133,7 @@ export default function App() {
       if (!f) return setStatus('Файл не сохранён. Добавьте его заново.');
       url = URL.createObjectURL(f); urls.current.set(id, url);
     }
-    const el: HTMLMediaElement = t.video && !S.current.soundOnly
+    const el: HTMLMediaElement = t.video && !S.current.soundOnly && !document.hidden
       ? v.current!
       : S.current.direct ? d.current! : a.current!;
     act.current = el;
@@ -310,19 +355,38 @@ export default function App() {
         if (positionReady.current) save('time', el.currentTime);
         if (el.duration > 0 && isFinite(el.duration)) try { navigator.mediaSession?.setPositionState({ duration: el.duration, position: Math.min(el.currentTime, el.duration), playbackRate: el.playbackRate }); } catch { /* не поддерживается */ }
       } else {
+        playIntent.current = !el.paused;
         setPlaying(!el.paused);
         if (navigator.mediaSession) navigator.mediaSession.playbackState = el.paused ? 'paused' : 'playing';
       }
     };
     const types = ['ended', 'error', 'timeupdate', 'play', 'pause'];
     els.forEach(el => types.forEach(t => el.addEventListener(t, on)));
-    const wake = () => { if (act.current && !act.current.paused) resume(); if (document.hidden && act.current === v.current) setStatus('Система может остановить видео в фоне. Включите «Только звук».'); };
+    const wake = () => {
+      const active = act.current;
+      if (document.visibilityState === 'hidden') {
+        if (active && active === v.current && !active.paused) switchMedia(S.current.direct ? d.current! : a.current!, true);
+        else if (active && !active.paused) resume();
+        return;
+      }
+      const t = S.current.queue.find(x => x.id === S.current.cur);
+      if (active && active !== v.current && t?.video && !S.current.soundOnly) {
+        switchMedia(v.current!, playIntent.current || !active.paused);
+      }
+      if (act.current && !act.current.paused) resume();
+    };
     const bye = (e: PageTransitionEvent) => { if (!e.persisted) urls.current.forEach(url => URL.revokeObjectURL(url)); };
     document.addEventListener('visibilitychange', wake); document.addEventListener('pointerdown', resume); window.addEventListener('pagehide', bye);
     const actions: [MediaSessionAction, MediaSessionActionHandler][] = [['play', () => start()], ['pause', () => act.current?.pause()], ['nexttrack', () => step(1)], ['previoustrack', () => step(-1)], ['seekto', x => { if (act.current && x.seekTime != null) act.current.currentTime = x.seekTime; }]];
     actions.forEach(([k, f]) => { try { navigator.mediaSession?.setActionHandler(k, f); } catch { /* пропускаем */ } });
     if (S.current.cur) open(S.current.cur, false, load('time', 0));
-    return () => { els.forEach(el => types.forEach(t => el.removeEventListener(t, on))); document.removeEventListener('visibilitychange', wake); document.removeEventListener('pointerdown', resume); window.removeEventListener('pagehide', bye); };
+    return () => {
+      els.forEach(el => types.forEach(t => el.removeEventListener(t, on)));
+      document.removeEventListener('visibilitychange', wake);
+      document.removeEventListener('pointerdown', resume);
+      window.removeEventListener('pagehide', bye);
+      actions.forEach(([action]) => { try { navigator.mediaSession?.setActionHandler(action, null); } catch { /* пропускаем */ } });
+    };
   }, []);
 
   useEffect(() => {
@@ -404,7 +468,14 @@ export default function App() {
       <select value={sleep} onChange={e => setSleep(+e.target.value)}>{[0, 10, 20, 30, 60].map(m => <option key={m} value={m}>{m ? `Сон: ${m} мин` : 'Таймер сна'}</option>)}</select>
       <button className={direct ? 'on' : ''} onClick={() => { S.current.direct = !direct; setDirect(!direct); reload(); }}>Прямой режим</button>
       {track?.video && <>
-        <button className={soundOnly ? 'on' : ''} onClick={() => { S.current.soundOnly = !soundOnly; setSoundOnly(!soundOnly); reload(); }}>Только звук (фон)</button>
+        <button className={soundOnly ? 'on' : ''} onClick={() => {
+          const next = !soundOnly;
+          const active = act.current;
+          S.current.soundOnly = next;
+          setSoundOnly(next);
+          if (active) switchMedia(next ? (S.current.direct ? d.current! : a.current!) : v.current!, !active.paused);
+          else reload();
+        }}>Только звук (фон)</button>
         <button onClick={() => { void v.current?.requestPictureInPicture?.().catch(() => setStatus('PiP недоступен')); }}>PiP</button>
         <button onClick={() => { void toggleFullscreen(); }}>Полный экран</button>
         {!soundOnly && audioTrackOptions.length > 0 && <label>Аудиодорожка
