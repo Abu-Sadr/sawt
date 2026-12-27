@@ -4,9 +4,16 @@ let ctx: AudioContext | undefined, comp: DynamicsCompressorNode | undefined;
 let nodes: BiquadFilterNode[] = [];
 const mediaSources = new WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>();
 const sources = new Set<MediaElementAudioSourceNode>();
+const stateListeners = new Set<(state: AudioContextState) => void>();
 export let analyser: AnalyserNode | undefined;
 let bypass = false;
 export const resume = () => { if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {}); };
+export const audioContextState = () => ctx?.state ?? 'unavailable';
+export const subscribeToAudioContextState = (listener: (state: AudioContextState) => void) => {
+  stateListeners.add(listener);
+  if (ctx) listener(ctx.state);
+  return () => stateListeners.delete(listener);
+};
 export const reduction = () => comp?.reduction ?? 0;
 export function init(el: HTMLMediaElement, d: Dsp): boolean {
   try {
@@ -15,7 +22,10 @@ export function init(el: HTMLMediaElement, d: Dsp): boolean {
       analyser = ctx.createAnalyser(); analyser.fftSize = 256;
       comp = ctx.createDynamicsCompressor();
       comp.threshold.value = -3; comp.knee.value = 0; comp.ratio.value = 20; comp.attack.value = 0.003;
-      ctx.onstatechange = () => { if ([...sources].some(source => !(source.mediaElement as HTMLMediaElement).paused)) resume(); };
+      ctx.onstatechange = () => {
+        stateListeners.forEach(listener => listener(ctx!.state));
+        if ([...sources].some(source => !(source.mediaElement as HTMLMediaElement).paused)) resume();
+      };
     }
     if (!mediaSources.has(el)) {
       const source = ctx.createMediaElementSource(el);

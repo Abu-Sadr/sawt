@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
+import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import Equalizer from './components/Equalizer';
 import Visualizer from './components/Visualizer';
-import { init, resume, type Dsp } from './audio/engine';
+import { audioContextState, init, resume, subscribeToAudioContextState, type Dsp } from './audio/engine';
 import { makeBands } from './audio/presets';
 import { load, save, getFile, putFile, delFile, getCover, putCover, delCover, delFiles, type Track } from './storage';
 
@@ -9,6 +10,36 @@ type Repeat = 'off' | 'all' | 'one';
 type Playlist = { id: string; name: string; trackIds: string[] };
 type AudioTrackInfo = { label: string; language: string; enabled: boolean };
 type VideoWithAudioTracks = HTMLVideoElement & { audioTracks?: ArrayLike<AudioTrackInfo> };
+type NativeMediaControl = { action: 'play' | 'pause' | 'ended' | 'nexttrack' | 'previoustrack' | 'seekto' | 'repeat' | 'shuffle'; position?: number; repeat?: Repeat; shuffle?: boolean };
+type NativePlaybackStatus = { title: string; state: string; isPlaying: boolean; position: number; duration: number; error: string; repeat?: Repeat; shuffle?: boolean };
+type NativeMediaPlaybackPlugin = {
+  prepare(options: { title: string; position: number; playing: boolean }): Promise<void>;
+  load(options: { uri: string; title: string; position: number; autoPlay: boolean; volume: number }): Promise<void>;
+  playUri(options: { uri: string; title: string; position: number; volume: number }): Promise<void>;
+  unload(options: { title: string; position: number; playing: boolean }): Promise<void>;
+  play(): Promise<void>;
+  pause(): Promise<void>;
+  seekTo(options: { position: number }): Promise<void>;
+  setVolume(options: { volume: number }): Promise<void>;
+  setModes(options: { repeat: Repeat; shuffle: boolean }): Promise<void>;
+  stop(): Promise<void>;
+  getStatus(): Promise<NativePlaybackStatus & { uri: string }>;
+  beginLocalFile(options: { transferId: string; fileName: string }): Promise<void>;
+  writeLocalFileChunk(options: { transferId: string; data: string }): Promise<void>;
+  finishLocalFile(options: { transferId: string }): Promise<{ uri: string }>;
+  requestNotificationPermission(): Promise<{ granted: boolean }>;
+  addListener(eventName: 'mediaControl', listener: (event: NativeMediaControl) => void): Promise<PluginListenerHandle>;
+  addListener(eventName: 'playbackStatus', listener: (event: NativePlaybackStatus) => void): Promise<PluginListenerHandle>;
+};
+const nativeMediaPlayback = registerPlugin<NativeMediaPlaybackPlugin>('MediaPlayback');
+
+function bytesToBase64(bytes: Uint8Array) {
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length)));
+  }
+  return btoa(binary);
+}
 
 function tracksFor(video: HTMLVideoElement | null) {
   const tracks = (video as VideoWithAudioTracks | null)?.audioTracks;
@@ -30,6 +61,7 @@ export default function App() {
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState([0, 0]);
   const [status, setStatus] = useState('');
+  const [diagnostics, setDiagnostics] = useState({ pause: 'нет', shutter: 'команд пока нет' });
   const [subs, setSubs] = useState('');
   const [sleep, setSleep] = useState(0);
   const [coverUrl, setCoverUrl] = useState('');
@@ -40,16 +72,232 @@ export default function App() {
   const a = useRef<HTMLAudioElement>(null), d = useRef<HTMLAudioElement>(null), v = useRef<HTMLVideoElement>(null);
   const act = useRef<HTMLMediaElement | null>(null), urls = useRef(new Map<string, string>()), token = useRef(0);
   const positionReady = useRef(false), playIntent = useRef(false);
+  const pauseOrigin = useRef<string | null>(null), backgroundPauseRetry = useRef(false);
+  const backgroundDirectSwitch = useRef(false);
+  const pendingNotificationControl = useRef<'play' | 'pause' | null>(null);
+  const nativeHandoff = useRef(false), nativeHandoffElement = useRef<HTMLMediaElement | null>(null);
+  const nativeHandoffTrack = useRef(''), nativeTransferToken = useRef(0);
+  const nativeLoadPending = useRef(false);
+  const nativeDesiredPlaying = useRef(false);
+  const nativeModesReady = useRef(false);
+  const nativeFileUris = useRef(new Map<string, string>()), nativeFileTransfers = useRef(new Map<string, Promise<string>>());
+  const notificationPermissionRequested = useRef(false);
   const linkDlg = useRef<HTMLDialogElement>(null), playlistDlg = useRef<HTMLDialogElement>(null);
   const S = useRef({ queue, cur, repeat, shuffle, direct, soundOnly, volume, dsp, playlists, activePlaylist, library });
   S.current = { queue, cur, repeat, shuffle, direct, soundOnly, volume, dsp, playlists, activePlaylist, library };
 
+  const isAndroidApp = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+  const mediaName = (el: HTMLMediaElement | null) => !el ? 'нет активного элемента'
+    : el === v.current ? 'video' : el === d.current ? 'audioDirect' : 'audioEl';
+  const recordPause = (reason: string, el: HTMLMediaElement | null = act.current) => {
+    const timeLabel = new Date().toLocaleTimeString();
+    setDiagnostics(current => ({
+      ...current,
+      pause: `${reason}${el ? ` (${mediaName(el)})` : ''} · ${timeLabel}`,
+    }));
+  };
+  const recordShutter = (action: 'play' | 'pause', el: HTMLMediaElement | null, result: string) => {
+    const timeLabel = new Date().toLocaleTimeString();
+    setDiagnostics(current => ({
+      ...current,
+      shutter: `${action.toUpperCase()} → ${mediaName(el)}: ${result} · ${timeLabel}`,
+    }));
+  };
+  const requestNotificationPermission = () => {
+    if (!isAndroidApp || notificationPermissionRequested.current) return;
+    notificationPermissionRequested.current = true;
+    nativeMediaPlayback.requestNotificationPermission().then(({ granted }) => {
+      if (!granted) setStatus('Разрешите Sawt показывать уведомления, чтобы плеер был виден в шторке.');
+    }).catch(() => {
+      notificationPermissionRequested.current = false;
+      setStatus('Не удалось запросить разрешение на уведомления.');
+    });
+  };
+
+  async function cacheNativeFile(trackId: string, fileName: string): Promise<string> {
+    const cached = nativeFileUris.current.get(trackId);
+    if (cached) return cached;
+    const pending = nativeFileTransfers.current.get(trackId);
+    if (pending) return pending;
+
+    const transfer = (async () => {
+      const file = await getFile(trackId);
+      if (!file) throw new Error('Локальный файл не найден в IndexedDB.');
+      const transferId = trackId;
+      await nativeMediaPlayback.beginLocalFile({ transferId, fileName });
+      const chunkSize = 256 * 1024;
+      for (let offset = 0; offset < file.size; offset += chunkSize) {
+        const bytes = new Uint8Array(await file.slice(offset, offset + chunkSize).arrayBuffer());
+        await nativeMediaPlayback.writeLocalFileChunk({ transferId, data: bytesToBase64(bytes) });
+      }
+      const result = await nativeMediaPlayback.finishLocalFile({ transferId });
+      nativeFileUris.current.set(trackId, result.uri);
+      return result.uri;
+    })();
+    nativeFileTransfers.current.set(trackId, transfer);
+    try {
+      return await transfer;
+    } finally {
+      nativeFileTransfers.current.delete(trackId);
+    }
+  }
+
+  const prepareNativeSession = (isPlaying: boolean, el: HTMLMediaElement | null = act.current) => {
+    if (!isAndroidApp) return;
+    requestNotificationPermission();
+    const t = S.current.queue.find(x => x.id === S.current.cur);
+    void nativeMediaPlayback.prepare({
+      title: t?.name ?? 'Sawt',
+      position: el && Number.isFinite(el.currentTime) ? el.currentTime : 0,
+      playing: isPlaying,
+    }).catch(() => setStatus('Не удалось запустить системную медиасессию.'));
+  };
+
+  const startNativePlayback = async (
+    el: HTMLMediaElement,
+    position = el.currentTime,
+    shouldPlay = true,
+  ) => {
+    const trackId = S.current.cur;
+    const t = S.current.queue.find(x => x.id === trackId);
+    if (!t) return;
+    if (nativeHandoff.current && nativeHandoffTrack.current === trackId) {
+      if (nativeLoadPending.current) return;
+      if (shouldPlay) await nativeMediaPlayback.play();
+      else await nativeMediaPlayback.pause();
+      return;
+    }
+    const my = ++nativeTransferToken.current;
+    nativeHandoff.current = true;
+    nativeLoadPending.current = true;
+    nativeDesiredPlaying.current = shouldPlay;
+    nativeHandoffElement.current = el;
+    nativeHandoffTrack.current = trackId;
+    requestNotificationPermission();
+    playIntent.current = shouldPlay;
+    if (shouldPlay && !el.paused) {
+      pauseOrigin.current = 'native handoff';
+      el.pause();
+    }
+    try {
+      const uri = t.url ?? await cacheNativeFile(t.id, t.name);
+      if (my !== nativeTransferToken.current || S.current.cur !== trackId) return;
+      const startAfterLoad = nativeDesiredPlaying.current;
+      await nativeMediaPlayback.load({
+        uri,
+        title: t.name,
+        position,
+        autoPlay: startAfterLoad,
+        volume: S.current.volume,
+      });
+      if (my !== nativeTransferToken.current || S.current.cur !== trackId) return;
+      playIntent.current = startAfterLoad;
+      setPlaying(startAfterLoad);
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = startAfterLoad ? 'playing' : 'paused';
+      recordPause('передача в нативный MediaPlayer', el);
+      nativeLoadPending.current = false;
+    } catch (error) {
+      if (my === nativeTransferToken.current) {
+        nativeHandoff.current = false;
+        nativeLoadPending.current = false;
+        nativeHandoffElement.current = null;
+        setPlaying(false);
+        playIntent.current = false;
+        const message = error instanceof Error ? error.message : String(error);
+        recordPause(`ошибка нативной передачи: ${message}`, el);
+        setStatus(`Не удалось передать файл нативному MediaPlayer: ${message}`);
+        prepareNativeSession(false, el);
+      }
+    }
+  };
+
+  const returnFromNative = async (force = false) => {
+    if (!nativeHandoff.current || (!force && S.current.soundOnly)) return;
+    if (nativeLoadPending.current) {
+      nativeTransferToken.current++;
+      nativeLoadPending.current = false;
+      nativeHandoff.current = false;
+      const el = nativeHandoffElement.current;
+      nativeHandoffElement.current = null;
+      nativeHandoffTrack.current = '';
+      if (el === act.current && playIntent.current) start();
+      return;
+    }
+    nativeTransferToken.current++;
+    nativeLoadPending.current = false;
+    const el = nativeHandoffElement.current;
+    const trackId = nativeHandoffTrack.current;
+    try {
+      const status = await nativeMediaPlayback.getStatus();
+      const shouldPlay = status.isPlaying;
+      await nativeMediaPlayback.unload({
+        title: status.title,
+        position: status.position,
+        playing: shouldPlay,
+      });
+      nativeHandoff.current = false;
+      nativeLoadPending.current = false;
+      nativeHandoffElement.current = null;
+      nativeHandoffTrack.current = '';
+      nativeLoadPending.current = false;
+      if (!el || el !== act.current || trackId !== S.current.cur) return;
+      if (Number.isFinite(status.position)) el.currentTime = status.position;
+      setTime([el.currentTime, status.duration || el.duration || 0]);
+      playIntent.current = shouldPlay;
+      setPlaying(shouldPlay);
+      if (shouldPlay) start();
+    } catch {
+      setStatus('Не удалось синхронизировать позицию нативного плеера.');
+    }
+  };
+
+  const stopNativePlayback = () => {
+    if (!isAndroidApp) return;
+    nativeTransferToken.current++;
+    nativeHandoff.current = false;
+    nativeLoadPending.current = false;
+    nativeHandoffElement.current = null;
+    nativeHandoffTrack.current = '';
+    void nativeMediaPlayback.stop().catch(() => setStatus('Не удалось остановить нативный плеер.'));
+  };
+
   const start = () => {
     const el = act.current;
     if (!el) return;
+    if (isAndroidApp && nativeHandoff.current && nativeHandoffTrack.current === S.current.cur) {
+      if (nativeLoadPending.current) {
+        nativeDesiredPlaying.current = true;
+        playIntent.current = true;
+        setPlaying(true);
+        return;
+      }
+      void nativeMediaPlayback.play().then(() => setPlaying(true)).catch(() => setStatus('Нативный MediaPlayer не смог продолжить воспроизведение.'));
+      return;
+    }
+    if (isAndroidApp && (document.hidden || S.current.soundOnly)) {
+      void startNativePlayback(el, el.currentTime, true);
+      return;
+    }
+    const t = S.current.queue.find(x => x.id === S.current.cur);
+    if (t && 'mediaSession' in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: t.name,
+        artist: 'Sawt',
+        artwork: [{ src: coverUrl || '/icon-512.png', sizes: '512x512', type: coverUrl ? coverType : 'image/png' }],
+      });
+      navigator.mediaSession.playbackState = 'playing';
+    }
+    prepareNativeSession(true, el);
     if (el !== d.current && !init(el, S.current.dsp)) setStatus('Web Audio недоступно; воспроизведение напрямую.');
     resume();
-    el.play().catch(() => {
+    el.play().catch(error => {
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = 'paused';
+      prepareNativeSession(false, el);
+      recordPause(`error play(): ${error instanceof Error ? error.message : String(error)}`, el);
+      if (pendingNotificationControl.current === 'play') {
+        recordShutter('play', el, 'play() отклонён');
+        pendingNotificationControl.current = null;
+      }
       if (act.current === el) setStatus(document.hidden
         ? 'Браузер заблокировал фоновое воспроизведение. Включите «Только звук» заранее или нажмите ▶.'
         : 'Браузер заблокировал воспроизведение. Нажмите ▶, чтобы начать.');
@@ -88,13 +336,90 @@ export default function App() {
     if (play) {
       if (target !== d.current && !init(target, S.current.dsp)) setStatus('Web Audio недоступно; воспроизведение напрямую.');
       resume();
-      target.play().catch(() => {
+      target.play().catch(error => {
+        recordPause(`error play(): ${error instanceof Error ? error.message : String(error)}`, target);
+        if (pendingNotificationControl.current === 'play') {
+          recordShutter('play', target, 'play() отклонён');
+          pendingNotificationControl.current = null;
+        }
         if (act.current === target) setStatus(document.hidden
           ? 'Браузер заблокировал фоновое воспроизведение. Включите «Только звук» заранее или нажмите ▶.'
           : 'Браузер заблокировал воспроизведение. Нажмите ▶, чтобы начать.');
       });
     }
   }
+
+  const pauseByUser = (reason: string) => {
+    const el = act.current;
+    if (isAndroidApp && nativeHandoff.current) {
+      playIntent.current = false;
+      setPlaying(false);
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = 'paused';
+      recordPause(reason, el);
+      if (nativeLoadPending.current) {
+        nativeDesiredPlaying.current = false;
+        if (pendingNotificationControl.current === 'pause') {
+          recordShutter('pause', el, 'команда сохранена до загрузки MediaPlayer');
+          pendingNotificationControl.current = null;
+        }
+        return;
+      }
+      void nativeMediaPlayback.pause().catch(() => setStatus('Нативный MediaPlayer не смог поставить воспроизведение на паузу.'));
+      if (pendingNotificationControl.current === 'pause') {
+        recordShutter('pause', el, 'нативный MediaPlayer поставлен на паузу');
+        pendingNotificationControl.current = null;
+      }
+      return;
+    }
+    if (!el) return;
+    if (el.paused) {
+      recordPause(`${reason}: уже на паузе`, el);
+      return;
+    }
+    playIntent.current = false;
+    setPlaying(false);
+    pauseOrigin.current = reason;
+    recordPause(reason, el);
+    el.pause();
+  };
+
+  const playFromControl = (origin: 'шторка' | 'MediaSession') => {
+    const active = act.current;
+    pendingNotificationControl.current = 'play';
+    recordShutter('play', active, `команда ${origin} получена`);
+    if (isAndroidApp && nativeHandoff.current) {
+      playIntent.current = true;
+      setPlaying(true);
+      if (nativeLoadPending.current) {
+        nativeDesiredPlaying.current = true;
+        pendingNotificationControl.current = null;
+        recordShutter('play', active, 'команда сохранена до загрузки MediaPlayer');
+        return;
+      }
+      void nativeMediaPlayback.play().then(() => {
+        if (navigator.mediaSession) navigator.mediaSession.playbackState = 'playing';
+        recordShutter('play', active, 'команда передана нативному MediaPlayer');
+        pendingNotificationControl.current = null;
+      }).catch(() => {
+        setPlaying(false);
+        pendingNotificationControl.current = null;
+        setStatus('Нативный MediaPlayer не смог продолжить воспроизведение.');
+      });
+    } else if (isAndroidApp && active) {
+      void startNativePlayback(active, active.currentTime, true);
+    } else if (active && document.hidden && active === v.current) {
+      switchMedia(d.current!, true);
+    } else if (active) {
+      start();
+    } else {
+      const id = S.current.cur || S.current.queue[0]?.id;
+      if (id) void open(id, true);
+      else {
+        pendingNotificationControl.current = null;
+        recordShutter('play', null, 'нет выбранного трека');
+      }
+    }
+  };
 
   function updateAudioTracks() {
     const tracks = tracksFor(v.current);
@@ -116,8 +441,31 @@ export default function App() {
     const t = S.current.queue.find(x => x.id === id);
     if (!t) return;
     const my = ++token.current;
+    if (nativeHandoff.current && nativeHandoffTrack.current !== id) {
+      nativeTransferToken.current++;
+      try {
+        const nativeState = await nativeMediaPlayback.getStatus();
+        await nativeMediaPlayback.unload({
+          title: nativeState.title,
+          position: nativeState.position,
+          playing: false,
+        });
+      } catch {
+        setStatus('Не удалось остановить предыдущий нативный трек.');
+      }
+      if (my !== token.current) return;
+      nativeHandoff.current = false;
+      nativeLoadPending.current = false;
+      nativeHandoffElement.current = null;
+      nativeHandoffTrack.current = '';
+    }
     positionReady.current = false;
     S.current.cur = id; setCur(id);
+    if (isAndroidApp && !t.url) {
+      void cacheNativeFile(t.id, t.name).catch(error => {
+        setStatus(`Нативная копия файла не подготовлена: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
     act.current = null;
     playIntent.current = play;
     [a.current, d.current, v.current].forEach(media => {
@@ -135,7 +483,8 @@ export default function App() {
     }
     const el: HTMLMediaElement = t.video && !S.current.soundOnly && !document.hidden
       ? v.current!
-      : S.current.direct ? d.current! : a.current!;
+      : document.hidden || S.current.direct || (t.video && S.current.soundOnly)
+        ? d.current! : a.current!;
     act.current = el;
     setStatus('');
     if (el === a.current && t.url) el.crossOrigin = 'anonymous'; else el.removeAttribute('crossorigin');
@@ -159,7 +508,16 @@ export default function App() {
   function step(dir: 1 | -1, ended = false) {
     const { queue: q, cur: c, repeat: r, shuffle: s } = S.current;
     if (!q.length) return;
-    if (ended && r === 'one') { act.current!.currentTime = 0; return start(); }
+    if (ended && r === 'one') {
+      if (isAndroidApp && nativeHandoff.current) {
+        void nativeMediaPlayback.seekTo({ position: 0 }).then(() => nativeMediaPlayback.play())
+          .catch(() => setStatus('Не удалось повторить текущий нативный трек.'));
+      } else if (act.current) {
+        act.current.currentTime = 0;
+        start();
+      }
+      return;
+    }
     const i = q.findIndex(x => x.id === c);
     let n = i + dir;
     if (s && q.length > 1) n = (i + 1 + Math.floor(Math.random() * (q.length - 1))) % q.length;
@@ -198,6 +556,7 @@ export default function App() {
 
   function remove(id: string) {
     if (id === S.current.cur) {
+      stopNativePlayback();
       token.current++;
       positionReady.current = false;
       const el = act.current;
@@ -221,6 +580,7 @@ export default function App() {
   async function clearQueue() {
     const ids = queue.map(t => t.id);
     if (cur && ids.includes(cur)) {
+      stopNativePlayback();
       token.current++;
       positionReady.current = false;
       const el = act.current;
@@ -255,6 +615,7 @@ export default function App() {
 
   function updateQueue(nextQueue: Track[]) {
     if (S.current.cur && !nextQueue.some(t => t.id === S.current.cur)) {
+      stopNativePlayback();
       token.current++;
       positionReady.current = false;
       const el = act.current;
@@ -343,21 +704,74 @@ export default function App() {
 
   useEffect(() => {
     const els = [a.current!, d.current!, v.current!];
+    const unsubscribeAudioContext = subscribeToAudioContextState(state => {
+      const active = act.current;
+      if (state === 'suspended' && active && active !== d.current && !active.paused) {
+        recordPause('suspended AudioContext', active);
+      }
+    });
     const on = (e: Event) => {
       const el = e.target as HTMLMediaElement;
       if (el !== act.current) return;
-      if (e.type === 'ended') step(1, true);
+      if (e.type === 'ended') {
+        recordPause('ended', el);
+        step(1, true);
+      }
       else if (e.type === 'error') {
+        recordPause('error media element', el);
         if (el === a.current && el.crossOrigin) { setDirect(true); S.current.direct = true; open(S.current.cur, true); }
         else setStatus('Этот файл или поток не воспроизводится на устройстве.');
       } else if (e.type === 'timeupdate') {
         setTime([el.currentTime, el.duration || 0]);
         if (positionReady.current) save('time', el.currentTime);
         if (el.duration > 0 && isFinite(el.duration)) try { navigator.mediaSession?.setPositionState({ duration: el.duration, position: Math.min(el.currentTime, el.duration), playbackRate: el.playbackRate }); } catch { /* не поддерживается */ }
+      } else if (e.type === 'play') {
+        playIntent.current = true;
+        setPlaying(true);
+        if (navigator.mediaSession) navigator.mediaSession.playbackState = 'playing';
+        if (!nativeHandoff.current) prepareNativeSession(true, el);
+        if (pendingNotificationControl.current === 'play') {
+          recordShutter('play', el, 'play event получен');
+          pendingNotificationControl.current = null;
+        }
       } else {
+        if (pauseOrigin.current) {
+          const reason = pauseOrigin.current;
+          recordPause(pauseOrigin.current, el);
+          if (pendingNotificationControl.current === 'pause') {
+            recordShutter('pause', el, 'pause event получен');
+            pendingNotificationControl.current = null;
+          }
+          pauseOrigin.current = null;
+          if (reason === 'native handoff') return;
+        } else if (isAndroidApp && document.hidden && playIntent.current) {
+          recordPause('pause от WebView в фоне: передача в нативный MediaPlayer', el);
+          void startNativePlayback(el, el.currentTime, true);
+          return;
+        } else if (document.hidden && playIntent.current) {
+          recordPause('visibilitychange: pause от WebView подавлена', el);
+          setPlaying(true);
+          if (navigator.mediaSession) navigator.mediaSession.playbackState = 'playing';
+          if (!backgroundPauseRetry.current) {
+            backgroundPauseRetry.current = true;
+            el.play().catch(error => {
+              recordPause(`error background resume: ${error instanceof Error ? error.message : String(error)}`, el);
+            });
+          }
+          return;
+        } else {
+          recordPause(el !== d.current && audioContextState() === 'suspended'
+            ? 'suspended AudioContext'
+            : 'pause от WebView', el);
+          if (pendingNotificationControl.current === 'pause') {
+            recordShutter('pause', el, 'pause event получен');
+            pendingNotificationControl.current = null;
+          }
+        }
         playIntent.current = !el.paused;
         setPlaying(!el.paused);
         if (navigator.mediaSession) navigator.mediaSession.playbackState = el.paused ? 'paused' : 'playing';
+        if (!nativeHandoff.current) prepareNativeSession(!el.paused, el);
       }
     };
     const types = ['ended', 'error', 'timeupdate', 'play', 'pause'];
@@ -365,19 +779,46 @@ export default function App() {
     const wake = () => {
       const active = act.current;
       if (document.visibilityState === 'hidden') {
-        if (active && active === v.current && !active.paused) switchMedia(d.current!, true);
+        backgroundPauseRetry.current = false;
+        if (isAndroidApp) {
+          if (active && !nativeHandoff.current && (!active.paused || playIntent.current)) {
+            recordPause(`visibilitychange: ${mediaName(active)} -> native MediaPlayer`, active);
+            void startNativePlayback(active, active.currentTime, !active.paused || playIntent.current);
+          }
+          return;
+        }
+        if (active && (active === v.current || active === a.current) && !active.paused) {
+          backgroundDirectSwitch.current = true;
+          recordPause(`visibilitychange: ${mediaName(active)} -> direct audio`, active);
+          switchMedia(d.current!, true);
+        }
         else if (active && !active.paused) resume();
         return;
       }
+      backgroundPauseRetry.current = false;
+      if (isAndroidApp && nativeHandoff.current) {
+        if (!S.current.soundOnly) void returnFromNative();
+        return;
+      }
       const t = S.current.queue.find(x => x.id === S.current.cur);
-      if (active && active !== v.current && t?.video && !S.current.soundOnly) {
+      if (backgroundDirectSwitch.current && active && active === d.current) {
+        backgroundDirectSwitch.current = false;
+        const target = t?.video && !S.current.soundOnly
+          ? v.current!
+          : S.current.direct ? d.current! : a.current!;
+        if (active !== target) switchMedia(target, playIntent.current || !active.paused);
+      } else if (active && active !== v.current && t?.video && !S.current.soundOnly) {
         switchMedia(v.current!, playIntent.current || !active.paused);
       }
       if (act.current && !act.current.paused) resume();
     };
     const bye = (e: PageTransitionEvent) => { if (!e.persisted) urls.current.forEach(url => URL.revokeObjectURL(url)); };
     document.addEventListener('visibilitychange', wake); document.addEventListener('pointerdown', resume); window.addEventListener('pagehide', bye);
-    const actions: [MediaSessionAction, MediaSessionActionHandler][] = [['play', () => start()], ['pause', () => act.current?.pause()], ['nexttrack', () => step(1)], ['previoustrack', () => step(-1)], ['seekto', x => { if (act.current && x.seekTime != null) act.current.currentTime = x.seekTime; }]];
+    const actions: [MediaSessionAction, MediaSessionActionHandler][] = [['play', () => playFromControl('MediaSession')], ['pause', () => pauseByUser('MediaSession')], ['nexttrack', () => step(1)], ['previoustrack', () => step(-1)], ['seekto', x => {
+      if (x.seekTime == null) return;
+      if (isAndroidApp && nativeHandoff.current) void nativeMediaPlayback.seekTo({ position: x.seekTime }).catch(() => setStatus('Не удалось перемотать нативный трек.'));
+      else if (act.current) act.current.currentTime = x.seekTime;
+    }]];
     actions.forEach(([k, f]) => { try { navigator.mediaSession?.setActionHandler(k, f); } catch { /* пропускаем */ } });
     if (S.current.cur) open(S.current.cur, false, load('time', 0));
     return () => {
@@ -385,7 +826,87 @@ export default function App() {
       document.removeEventListener('visibilitychange', wake);
       document.removeEventListener('pointerdown', resume);
       window.removeEventListener('pagehide', bye);
+      unsubscribeAudioContext();
       actions.forEach(([action]) => { try { navigator.mediaSession?.setActionHandler(action, null); } catch { /* пропускаем */ } });
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isAndroidApp) return;
+    let disposed = false;
+    let listener: PluginListenerHandle | undefined;
+    nativeMediaPlayback.addListener('mediaControl', ({ action, position, repeat: nativeRepeat, shuffle: nativeShuffle }) => {
+      const active = act.current;
+      if (action === 'repeat') {
+        if (nativeRepeat === 'off' || nativeRepeat === 'all' || nativeRepeat === 'one') setRepeat(nativeRepeat);
+        return;
+      }
+      if (action === 'shuffle') {
+        if (typeof nativeShuffle === 'boolean') setShuffle(nativeShuffle);
+        return;
+      }
+      if (action === 'ended') {
+        recordPause('native MediaPlayer: ended', active);
+        setPlaying(false);
+        playIntent.current = false;
+        step(1, true);
+        return;
+      }
+      if (action === 'nexttrack') {
+        step(1);
+        return;
+      }
+      if (action === 'previoustrack') {
+        step(-1);
+        return;
+      }
+      if (action === 'seekto') {
+        if (active && position != null) active.currentTime = position;
+        return;
+      }
+      pendingNotificationControl.current = action;
+      recordShutter(action, active, `команда получена; ${action === 'play' ? 'play()' : 'pause()'} на ${mediaName(active)}`);
+      if (action === 'play') {
+        playFromControl('шторка');
+      } else if (active) {
+        pauseByUser('шторка');
+      } else {
+        pendingNotificationControl.current = null;
+        recordPause('шторка: нет активного элемента', null);
+      }
+    }).then(handle => {
+      if (disposed) void handle.remove();
+      else listener = handle;
+    }).catch(() => setStatus('Не удалось подключить управление плеером из шторки.'));
+    let statusListener: PluginListenerHandle | undefined;
+    nativeMediaPlayback.addListener('playbackStatus', event => {
+      if (!nativeHandoff.current) return;
+      if (nativeLoadPending.current) {
+        setTime([event.position, event.duration]);
+        return;
+      }
+      setPlaying(event.isPlaying);
+      playIntent.current = event.isPlaying;
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = event.isPlaying ? 'playing' : 'paused';
+      setTime([event.position, event.duration]);
+      if (event.duration > 0) {
+        try {
+          navigator.mediaSession?.setPositionState({
+            duration: event.duration,
+            position: Math.min(event.position, event.duration),
+            playbackRate: 1,
+          });
+        } catch { /* not supported */ }
+      }
+      if (event.error) setStatus(`Нативный MediaPlayer: ${event.error}`);
+    }).then(handle => {
+      if (disposed) void handle.remove();
+      else statusListener = handle;
+    }).catch(() => setStatus('Не удалось получить состояние нативного MediaPlayer.'));
+    return () => {
+      disposed = true;
+      void listener?.remove();
+      void statusListener?.remove();
     };
   }, []);
 
@@ -393,7 +914,32 @@ export default function App() {
     save('queue', queue); save('library', library); save('playlists', playlists); save('activePlaylist', activePlaylist);
     save('cur', cur); save('repeat', repeat); save('shuffle', shuffle); save('volume', volume); save('dsp', dsp); save('direct', direct);
   }, [queue, library, playlists, activePlaylist, cur, repeat, shuffle, volume, dsp, direct]);
-  useEffect(() => { if (act.current) act.current.volume = volume; }, [volume]);
+  useEffect(() => {
+    if (!isAndroidApp) return;
+    let disposed = false;
+    void nativeMediaPlayback.getStatus().then(({ repeat: savedRepeat, shuffle: savedShuffle }) => {
+      if (disposed) return;
+      if (savedRepeat === 'off' || savedRepeat === 'all' || savedRepeat === 'one') setRepeat(savedRepeat);
+      if (typeof savedShuffle === 'boolean') setShuffle(savedShuffle);
+    }).catch(() => {
+      if (!disposed) setStatus('Не удалось загрузить настройки управления из шторки.');
+    }).finally(() => {
+      if (!disposed) nativeModesReady.current = true;
+    });
+    return () => { disposed = true; };
+  }, []);
+  useEffect(() => {
+    if (!isAndroidApp || !nativeModesReady.current) return;
+    void nativeMediaPlayback.setModes({ repeat, shuffle }).catch(() => {
+      setStatus('Не удалось обновить настройки управления в шторке.');
+    });
+  }, [repeat, shuffle]);
+  useEffect(() => {
+    if (act.current) act.current.volume = volume;
+    if (nativeHandoff.current) {
+      void nativeMediaPlayback.setVolume({ volume }).catch(() => setStatus('Не удалось изменить громкость нативного плеера.'));
+    }
+  }, [volume]);
   useEffect(() => {
     let cancelled = false;
     let url = '';
@@ -428,7 +974,16 @@ export default function App() {
     const id = setInterval(() => {
       const left = (end - Date.now()) / 1000, el = act.current;
       if (el && left < 5) el.volume = S.current.volume * Math.max(0, left / 5);
-      if (left <= 0) { el?.pause(); if (el) el.volume = S.current.volume; setSleep(0); }
+      if (left <= 0) {
+        if (el) {
+          if (!el.paused) {
+            pauseOrigin.current = 'таймер сна';
+            el.pause();
+          }
+          el.volume = S.current.volume;
+        }
+        setSleep(0);
+      }
     }, 200);
     return () => { clearInterval(id); if (act.current) act.current.volume = S.current.volume; };
   }, [sleep]);
@@ -457,14 +1012,30 @@ export default function App() {
     {!track && <p className="truncate">Добавьте файл или ссылку на поток</p>}
     <Visualizer />
     {status && <p role="status" className="text-amber-300">{status}</p>}
-    <input type="range" aria-label="Позиция" className="w-full" max={time[1] || 0} value={time[0]} onChange={e => { if (act.current) act.current.currentTime = +e.target.value; }} />
+    <input type="range" aria-label="Позиция" className="w-full" max={time[1] || 0} value={time[0]} onChange={e => {
+      const position = +e.target.value;
+      if (isAndroidApp && nativeHandoff.current) {
+        void nativeMediaPlayback.seekTo({ position }).catch(() => setStatus('Не удалось перемотать нативный трек.'));
+      } else if (act.current) act.current.currentTime = position;
+    }} />
     <p className="text-sm">{clock(time[0])} / {isFinite(time[1]) ? clock(time[1]) : 'эфир'}</p>
     <div className="flex flex-wrap gap-2">
       <button aria-label="Назад" onClick={() => step(-1)}>⏮</button>
-      <button className="on" aria-label="Играть или пауза" onClick={() => playing ? act.current?.pause() : act.current ? start() : queue[0] && open(queue[0].id, true)}>{playing ? '⏸' : '▶'}</button>
+      <button className="on" aria-label="Играть или пауза" onClick={() => playing ? pauseByUser('кнопка UI') : act.current ? start() : queue[0] && open(queue[0].id, true)}>{playing ? '⏸' : '▶'}</button>
       <button aria-label="Дальше" onClick={() => step(1)}>⏭</button>
-      <button className={shuffle ? 'on' : ''} onClick={() => setShuffle(!shuffle)}>Вперемешку</button>
-      <button onClick={() => setRepeat(repeat === 'off' ? 'all' : repeat === 'all' ? 'one' : 'off')}>Повтор: {{ off: 'нет', all: 'все', one: 'один' }[repeat]}</button>
+      <button className={shuffle ? 'on' : ''} aria-label="Вперемешку" aria-pressed={shuffle} onClick={() => setShuffle(!shuffle)}>
+        <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="m18 14 4 4-4 4" /><path d="M2 18h2.5a6 6 0 0 0 4.2-1.7L17.3 7.7A6 6 0 0 1 21.5 6H22" />
+          <path d="m18 2 4 4-4 4" /><path d="M2 6h2.5a6 6 0 0 1 4.2 1.7l1.5 1.5m4 4 1.1 1.1a6 6 0 0 0 4.2 1.7H22" />
+        </svg>
+      </button>
+      <button className={repeat !== 'off' ? 'on' : ''} aria-label={repeat === 'one' ? 'Повтор одного трека' : repeat === 'all' ? 'Повтор плейлиста' : 'Повтор выключен'} aria-pressed={repeat !== 'off'} onClick={() => setRepeat(repeat === 'off' ? 'all' : repeat === 'all' ? 'one' : 'off')}>
+        <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="m17 2 4 4-4 4" /><path d="M3 11V9a3 3 0 0 1 3-3h15" />
+          <path d="m7 22-4-4 4-4" /><path d="M21 13v2a3 3 0 0 1-3 3H3" />
+          {repeat === 'one' && <text x="10" y="15" fill="currentColor" stroke="none" fontSize="8" fontWeight="bold">1</text>}
+        </svg>
+      </button>
       <select value={sleep} onChange={e => setSleep(+e.target.value)}>{[0, 10, 20, 30, 60].map(m => <option key={m} value={m}>{m ? `Сон: ${m} мин` : 'Таймер сна'}</option>)}</select>
       <button className={direct ? 'on' : ''} onClick={() => { S.current.direct = !direct; setDirect(!direct); reload(); }}>Прямой режим</button>
       {track?.video && <>
@@ -473,8 +1044,13 @@ export default function App() {
           const active = act.current;
           S.current.soundOnly = next;
           setSoundOnly(next);
-          if (active) switchMedia(next ? d.current! : v.current!, !active.paused);
-          else reload();
+          if (isAndroidApp && nativeHandoff.current) {
+            if (!next) void returnFromNative(true);
+          } else if (active && isAndroidApp && next && !active.paused) {
+            void startNativePlayback(active, active.currentTime, true);
+          } else if (active) {
+            switchMedia(next ? d.current! : v.current!, !active.paused);
+          } else reload();
         }}>Только звук (фон)</button>
         <button onClick={() => { void v.current?.requestPictureInPicture?.().catch(() => setStatus('PiP недоступен')); }}>PiP</button>
         <button onClick={() => { void toggleFullscreen(); }}>Полный экран</button>
