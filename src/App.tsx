@@ -211,30 +211,55 @@ export default function App() {
     }
   };
 
+  const restoreWebPlayback = (el: HTMLMediaElement, shouldPlay: boolean) => {
+    const track = S.current.queue.find(t => t.id === S.current.cur);
+    if (track?.video && !S.current.soundOnly && el !== v.current && v.current) {
+      switchMedia(v.current, shouldPlay);
+    } else if (shouldPlay) {
+      start();
+    }
+  };
+
   const returnFromNative = async (force = false) => {
     if (!nativeHandoff.current || (!force && S.current.soundOnly)) return;
     if (nativeLoadPending.current) {
-      nativeTransferToken.current++;
+      const transfer = ++nativeTransferToken.current;
+      const selection = token.current;
       nativeLoadPending.current = false;
       nativeHandoff.current = false;
       const el = nativeHandoffElement.current;
+      const trackId = nativeHandoffTrack.current;
       nativeHandoffElement.current = null;
       nativeHandoffTrack.current = '';
-      if (el === act.current && playIntent.current) start();
+      // A load may already have been sent to the service.
+      try {
+        await nativeMediaPlayback.unload({
+          title: S.current.queue.find(t => t.id === trackId)?.name ?? 'Sawt',
+          position: el?.currentTime ?? 0,
+          playing: playIntent.current,
+        });
+      } catch {
+        setStatus('Не удалось остановить нативный плеер.');
+        return;
+      }
+      if (transfer !== nativeTransferToken.current || selection !== token.current || trackId !== S.current.cur) return;
+      if (el && el === act.current) restoreWebPlayback(el, playIntent.current);
       return;
     }
-    nativeTransferToken.current++;
+    const transfer = ++nativeTransferToken.current;
     nativeLoadPending.current = false;
     const el = nativeHandoffElement.current;
     const trackId = nativeHandoffTrack.current;
     try {
       const status = await nativeMediaPlayback.getStatus();
+      if (transfer !== nativeTransferToken.current || trackId !== S.current.cur) return;
       const shouldPlay = status.isPlaying;
       await nativeMediaPlayback.unload({
         title: status.title,
         position: status.position,
         playing: shouldPlay,
       });
+      if (transfer !== nativeTransferToken.current || trackId !== S.current.cur) return;
       nativeHandoff.current = false;
       nativeLoadPending.current = false;
       nativeHandoffElement.current = null;
@@ -245,7 +270,7 @@ export default function App() {
       setTime([el.currentTime, status.duration || el.duration || 0]);
       playIntent.current = shouldPlay;
       setPlaying(shouldPlay);
-      if (shouldPlay) start();
+      restoreWebPlayback(el, shouldPlay);
     } catch {
       setStatus('Не удалось синхронизировать позицию нативного плеера.');
     }
@@ -441,10 +466,11 @@ export default function App() {
     const t = S.current.queue.find(x => x.id === id);
     if (!t) return;
     const my = ++token.current;
-    if (nativeHandoff.current && nativeHandoffTrack.current !== id) {
+    if (nativeHandoff.current) {
       nativeTransferToken.current++;
       try {
         const nativeState = await nativeMediaPlayback.getStatus();
+        if (my !== token.current) return;
         await nativeMediaPlayback.unload({
           title: nativeState.title,
           position: nativeState.position,
@@ -485,6 +511,12 @@ export default function App() {
       ? v.current!
       : document.hidden || S.current.direct || (t.video && S.current.soundOnly)
         ? d.current! : a.current!;
+    // A hidden video can retain its last frame and source while audio plays.
+    // Clear it before selecting another source in an audio-only element.
+    if (el !== v.current && v.current?.hasAttribute('src')) {
+      v.current.removeAttribute('src');
+      v.current.load();
+    }
     act.current = el;
     setStatus('');
     if (el === a.current && t.url) el.crossOrigin = 'anonymous'; else el.removeAttribute('crossorigin');

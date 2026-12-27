@@ -206,6 +206,7 @@ public class MediaPlaybackService extends Service {
                 }
                 shuffleEnabled = intent.getBooleanExtra(EXTRA_SHUFFLE, shuffleEnabled);
             }
+            updatePlayerLooping();
             persistModes();
             if (foreground) updateSessionAndNotification();
             else {
@@ -260,6 +261,8 @@ public class MediaPlaybackService extends Service {
             if (mediaPlayer != null) mediaPlayer.setVolume(volume, volume);
         } else if (ACTION_TOGGLE_REPEAT.equals(action)) {
             repeatMode = "off".equals(repeatMode) ? "all" : "all".equals(repeatMode) ? "one" : "off";
+            updatePlayerLooping();
+            persistModes();
             persistState();
             sendControl("repeat");
         } else if (ACTION_TOGGLE_SHUFFLE.equals(action)) {
@@ -292,7 +295,9 @@ public class MediaPlaybackService extends Service {
             player.setAudioAttributes(audioAttributes);
             player.setVolume(volume, volume);
             player.setOnPreparedListener(preparedPlayer -> {
+                if (preparedPlayer != mediaPlayer) return;
                 prepared = true;
+                updatePlayerLooping();
                 duration = Math.max(0, preparedPlayer.getDuration());
                 if (position > 0) preparedPlayer.seekTo((int) Math.min(position, duration));
                 if (wantsPlay) startNativePlayback();
@@ -305,6 +310,14 @@ public class MediaPlaybackService extends Service {
                 }
             });
             player.setOnCompletionListener(completedPlayer -> {
+                if (completedPlayer != mediaPlayer) return;
+                // Handle a mode change arriving at the end of playback.
+                if ("one".equals(repeatMode) && wantsPlay) {
+                    position = 0;
+                    updatePlayerLooping();
+                    startNativePlayback();
+                    return;
+                }
                 position = duration;
                 wantsPlay = false;
                 state = "ended";
@@ -347,6 +360,12 @@ public class MediaPlaybackService extends Service {
         updateSessionAndNotification();
         refreshNotification();
         persistState();
+    }
+
+    private void updatePlayerLooping() {
+        if (mediaPlayer != null && isPrepared()) {
+            mediaPlayer.setLooping("one".equals(repeatMode));
+        }
     }
 
     private void playNative() {
