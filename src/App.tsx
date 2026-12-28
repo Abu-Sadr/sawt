@@ -57,7 +57,7 @@ export default function App() {
   const [shuffle, setShuffle] = useState(() => load('shuffle', false));
   const [volume, setVolume] = useState(() => load('volume', 1));
   const [dsp, setDsp] = useState<Dsp>(() => load('dsp', { bands: makeBands(10), bass: 0, cut: 90, guard: true, bypass: false }));
-  const [direct, setDirect] = useState(() => load('direct', false));
+  const [direct, setDirect] = useState(false);
   const [soundOnly, setSoundOnly] = useState(false);
   const [videoReadyId, setVideoReadyId] = useState('');
   const [playing, setPlaying] = useState(false);
@@ -83,6 +83,7 @@ export default function App() {
   const nativeCacheWait = useRef<{ id: string; selection: number; el: HTMLMediaElement } | null>(null);
   const nativeDesiredPlaying = useRef(false);
   const nativeModesReady = useRef(false);
+  const systemPauseAt = useRef(0);
   const nativeFileUris = useRef(new Map<string, string>()), nativeFileTransfers = useRef(new Map<string, Promise<string>>());
   const notificationPermissionRequested = useRef(false);
   const linkDlg = useRef<HTMLDialogElement>(null), playlistDlg = useRef<HTMLDialogElement>(null);
@@ -261,7 +262,7 @@ export default function App() {
 
   const restoreWebPlayback = (el: HTMLMediaElement, shouldPlay: boolean, position = el.currentTime) => {
     const track = S.current.queue.find(t => t.id === S.current.cur);
-    if (track?.video && !S.current.soundOnly && !document.hidden && v.current) {
+    if (track?.video && !document.hidden && v.current) {
       // Rebind even when the previous handoff used the video element.
       switchMedia(v.current, shouldPlay, position);
     } else {
@@ -270,8 +271,8 @@ export default function App() {
     }
   };
 
-  const returnFromNative = async (force = false) => {
-    if (!nativeHandoff.current || (!force && S.current.soundOnly)) return;
+  const returnFromNative = async () => {
+    if (!nativeHandoff.current || S.current.queue.find(x => x.id === S.current.cur)?.video) return;
     if (nativeLoadPending.current) {
       const transfer = ++nativeTransferToken.current;
       const selection = token.current;
@@ -551,6 +552,31 @@ export default function App() {
     }
     act.current = null;
     playIntent.current = play;
+    if (isAndroidApp && t.video) {
+      [a.current, d.current, v.current].forEach(media => { if (media) { media.onloadedmetadata = null; media.pause(); } });
+      setStatus(t.url ? '' : 'Готовлю звук…');
+      try {
+        const uri = t.url ?? await cacheNativeFile(t.id, t.name);
+        if (my !== token.current) return;
+        requestNotificationPermission();
+        nativeHandoff.current = true;
+        nativeHandoffTrack.current = id;
+        nativeHandoffElement.current = null;
+        nativeLoadPending.current = false;
+        setTime([at, 0]);
+        await nativeMediaPlayback.load({ uri, title: t.name, position: at, autoPlay: play, volume: S.current.volume });
+        if (my !== token.current) return;
+        setPlaying(play);
+        setStatus('');
+      } catch (error) {
+        if (my === token.current) {
+          nativeHandoff.current = false;
+          setPlaying(false);
+          setStatus(`Не удалось открыть звук видео: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      return;
+    }
     [a.current, d.current, v.current].forEach(media => {
       if (!media) return;
       media.onloadedmetadata = null;
@@ -570,9 +596,9 @@ export default function App() {
       if (!f) return setStatus('Файл не сохранён. Добавьте его заново.');
       url = URL.createObjectURL(f); urls.current.set(id, url);
     }
-    const el: HTMLMediaElement = t.video && !S.current.soundOnly && !document.hidden
+    const el: HTMLMediaElement = t.video && !document.hidden
       ? v.current!
-      : document.hidden || S.current.direct || (t.video && S.current.soundOnly)
+      : document.hidden || S.current.direct
         ? d.current! : a.current!;
     act.current = el;
     if (el === v.current) watchVideoFrame(el, id, my);
@@ -622,6 +648,7 @@ export default function App() {
       urls.current.set(t.id, URL.createObjectURL(f));
       try {
         await putFile(t.id, f);
+        if (isAndroidApp && t.video) void cacheNativeFile(t.id, t.name).catch(() => {});
       } catch {
         setStatus(`«${f.name}» не поместится в память: пропадёт после перезахода.`);
       }
@@ -850,6 +877,7 @@ export default function App() {
           }
           return;
         } else {
+          if (playIntent.current && !el.ended) systemPauseAt.current = Date.now();
           recordPause(el !== d.current && audioContextState() === 'suspended'
             ? 'suspended AudioContext'
             : 'pause от WebView', el);
@@ -871,9 +899,10 @@ export default function App() {
       if (document.visibilityState === 'hidden') {
         backgroundPauseRetry.current = false;
         if (isAndroidApp) {
-          if (active && !nativeHandoff.current && (!active.paused || playIntent.current)) {
+          const justPaused = Date.now() - systemPauseAt.current < 1500;
+          if (active && !nativeHandoff.current && (!active.paused || playIntent.current || justPaused)) {
             recordPause(`visibilitychange: ${mediaName(active)} -> native MediaPlayer`, active);
-            void startNativePlayback(active, active.currentTime, !active.paused || playIntent.current);
+            void startNativePlayback(active, active.currentTime, !active.paused || playIntent.current || justPaused);
           }
           return;
         }
@@ -887,17 +916,17 @@ export default function App() {
       }
       backgroundPauseRetry.current = false;
       if (isAndroidApp && nativeHandoff.current) {
-        if (!S.current.soundOnly) void returnFromNative();
+        void returnFromNative();
         return;
       }
       const t = S.current.queue.find(x => x.id === S.current.cur);
       if (backgroundDirectSwitch.current && active && active === d.current) {
         backgroundDirectSwitch.current = false;
-        const target = t?.video && !S.current.soundOnly
+        const target = t?.video
           ? v.current!
           : S.current.direct ? d.current! : a.current!;
         if (active !== target) switchMedia(target, playIntent.current || !active.paused);
-      } else if (active && active !== v.current && t?.video && !S.current.soundOnly) {
+      } else if (active && active !== v.current && t?.video) {
         switchMedia(v.current!, playIntent.current || !active.paused);
       }
       if (isAndroidApp && act.current?.paused && playIntent.current) start();
@@ -980,6 +1009,7 @@ export default function App() {
       playIntent.current = event.isPlaying;
       if (navigator.mediaSession) navigator.mediaSession.playbackState = event.isPlaying ? 'playing' : 'paused';
       setTime([event.position, event.duration]);
+      save('time', event.position);
       if (event.duration > 0) {
         try {
           navigator.mediaSession?.setPositionState({
@@ -1066,6 +1096,7 @@ export default function App() {
       const left = (end - Date.now()) / 1000, el = act.current;
       if (el && left < 5) el.volume = S.current.volume * Math.max(0, left / 5);
       if (left <= 0) {
+        if (nativeHandoff.current) pauseByUser('таймер сна');
         if (el) {
           if (!el.paused) {
             pauseOrigin.current = 'таймер сна';
@@ -1093,8 +1124,7 @@ export default function App() {
   return <main className="mx-auto max-w-xl space-y-4 p-4">
     <h1 className="text-2xl font-bold">Sawt</h1>
     <audio ref={a} /><audio ref={d} />
-    <video ref={v} playsInline controls className={track?.video && !soundOnly
-      ? `w-full rounded-lg ${videoReadyId === cur ? '' : 'invisible'}` : 'hidden'}>{subs && <track key={subs} src={subs} kind="subtitles" default />}</video>
+    <video ref={v} playsInline className="hidden" />
     {track && <div className="flex items-center gap-3">
       {coverUrl
         ? <img src={coverUrl} alt={`Обложка: ${track.name}`} className="h-16 w-16 rounded object-cover" />
@@ -1113,7 +1143,7 @@ export default function App() {
     <p className="text-sm">{clock(time[0])} / {isFinite(time[1]) ? clock(time[1]) : 'эфир'}</p>
     <div className="flex flex-wrap gap-2">
       <button aria-label="Назад" onClick={() => step(-1)}>⏮</button>
-      <button className="on" aria-label="Играть или пауза" onClick={() => playing ? pauseByUser('кнопка UI') : act.current ? start() : queue[0] && open(queue[0].id, true)}>{playing ? '⏸' : '▶'}</button>
+      <button className="on" aria-label="Играть или пауза" onClick={() => playing ? pauseByUser('кнопка UI') : nativeHandoff.current ? playFromControl('MediaSession') : act.current ? start() : queue.length ? void open(cur || queue[0].id, true) : undefined}>{playing ? '⏸' : '▶'}</button>
       <button aria-label="Дальше" onClick={() => step(1)}>⏭</button>
       <button className={shuffle ? 'on' : ''} aria-label="Вперемешку" aria-pressed={shuffle} onClick={() => setShuffle(!shuffle)}>
         <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1129,28 +1159,6 @@ export default function App() {
         </svg>
       </button>
       <select value={sleep} onChange={e => setSleep(+e.target.value)}>{[0, 10, 20, 30, 60].map(m => <option key={m} value={m}>{m ? `Сон: ${m} мин` : 'Таймер сна'}</option>)}</select>
-      <button className={direct ? 'on' : ''} onClick={() => { S.current.direct = !direct; setDirect(!direct); reload(); }}>Прямой режим</button>
-      {track?.video && <>
-        <button className={soundOnly ? 'on' : ''} onClick={() => {
-          const next = !soundOnly;
-          const active = act.current;
-          S.current.soundOnly = next;
-          setSoundOnly(next);
-          if (isAndroidApp && nativeHandoff.current) {
-            if (!next) void returnFromNative(true);
-          } else if (active) {
-            switchMedia(next ? d.current! : v.current!, !active.paused);
-          } else reload();
-        }}>Только звук (фон)</button>
-        <button onClick={() => { void v.current?.requestPictureInPicture?.().catch(() => setStatus('PiP недоступен')); }}>PiP</button>
-        <button onClick={() => { void toggleFullscreen(); }}>Полный экран</button>
-        {!soundOnly && audioTrackOptions.length > 0 && <label>Аудиодорожка
-          <select aria-label="Аудиодорожка" value={selectedAudioTrack} onChange={e => selectAudioTrack(+e.target.value)}>
-            {audioTrackOptions.map(option => <option key={option.index} value={option.index}>{option.label}</option>)}
-          </select>
-        </label>}
-        <label className="btn flex items-center">Субтитры<input hidden type="file" accept=".vtt,.srt" onChange={e => addSubs(e.target.files?.[0])} /></label>
-      </>}
     </div>
     <label className="block">Громкость<input type="range" className="w-full" max={1} step={0.01} value={volume} onChange={e => setVolume(+e.target.value)} /></label>
     <div className="flex flex-wrap gap-2">
