@@ -4,7 +4,8 @@ import { load, save, getFile, putFile, delFile, getCover, putCover, delCover, de
 
 type Repeat = 'off' | 'all' | 'one';
 type Playlist = { id: string; name: string; trackIds: string[] };
-type View = 'all' | 'favorites' | 'recents' | 'playlists';
+type TrackMeta = { artist?: string; album?: string };
+type View = 'all' | 'favorites' | 'recents' | 'playlists' | 'artists' | 'albums';
 type SortMode = 'default' | 'asc' | 'desc';
 
 type NativeMediaControl = {
@@ -47,6 +48,9 @@ type NativeMediaPlaybackPlugin = {
 
 const nativeMediaPlayback = registerPlugin<NativeMediaPlaybackPlugin>('MediaPlayback');
 
+const UNKNOWN_ARTIST = 'Неизвестный исполнитель';
+const UNKNOWN_ALBUM = 'Неизвестный альбом';
+
 const GRADIENTS = [
   'linear-gradient(135deg, #6e4532 0%, #3b2419 100%)',
   'linear-gradient(135deg, #6e2d4b 0%, #361726 100%)',
@@ -56,9 +60,9 @@ const GRADIENTS = [
   'linear-gradient(135deg, #275861 0%, #142f34 100%)',
 ];
 
-function coverGradient(id: string) {
+function coverGradient(key: string) {
   let hash = 0;
-  for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+  for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
   return GRADIENTS[hash % GRADIENTS.length];
 }
 
@@ -70,7 +74,13 @@ function bytesToBase64(bytes: Uint8Array) {
   return btoa(binary);
 }
 
-function trackSubtitle(t: Track) {
+function trackSubtitle(t: Track, metaMap: Record<string, TrackMeta>) {
+  const m = metaMap[t.id];
+  const artist = m?.artist?.trim();
+  const album = m?.album?.trim();
+  if (artist && album) return `${artist} • ${album}`;
+  if (artist) return artist;
+  if (album) return album;
   if (t.url) return 'Поток';
   if (t.video) return 'Видео';
   return 'Аудио';
@@ -137,6 +147,7 @@ export default function App() {
   const [playlists, setPlaylists] = useState<Playlist[]>(() => load('playlists', []));
   const [favorites, setFavorites] = useState<string[]>(() => load('favorites', []));
   const [recents, setRecents] = useState<string[]>(() => load('recents', []));
+  const [meta, setMeta] = useState<Record<string, TrackMeta>>(() => load('meta', {}));
   const [activePlaylist, setActivePlaylist] = useState(() => load('activePlaylist', ''));
   const [cur, setCur] = useState<string>(() => load('cur', ''));
   const [repeat, setRepeat] = useState<Repeat>(() => load('repeat', 'off'));
@@ -151,6 +162,8 @@ export default function App() {
 
   const [view, setView] = useState<View>('all');
   const [selectedPlaylistId, setSelectedPlaylistId] = useState('');
+  const [selectedArtist, setSelectedArtist] = useState<string | null>(null);
+  const [selectedAlbum, setSelectedAlbum] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [sortMode, setSortMode] = useState<SortMode>('default');
   const [playerOpen, setPlayerOpen] = useState(false);
@@ -190,8 +203,11 @@ export default function App() {
     playlists,
     activePlaylist,
     library,
+    meta,
     view,
     selectedPlaylistId,
+    selectedArtist,
+    selectedAlbum,
   });
   S.current = {
     queue,
@@ -201,8 +217,11 @@ export default function App() {
     playlists,
     activePlaylist,
     library,
+    meta,
     view,
     selectedPlaylistId,
+    selectedArtist,
+    selectedAlbum,
   };
 
   const isAndroidApp = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
@@ -469,9 +488,11 @@ export default function App() {
     }
     const t = findTrack(S.current.cur);
     if (t && 'mediaSession' in navigator) {
+      const m = S.current.meta[t.id];
       navigator.mediaSession.metadata = new MediaMetadata({
         title: t.name,
-        artist: 'Sawt',
+        artist: m?.artist?.trim() || 'Sawt',
+        album: m?.album?.trim() || '',
         artwork: [{ src: coverUrl || '/icon-512.png', sizes: '512x512', type: coverUrl ? coverType : 'image/png' }],
       });
       navigator.mediaSession.playbackState = 'playing';
@@ -710,6 +731,19 @@ export default function App() {
     void open(list[(n + list.length) % list.length].id, true);
   }
 
+  function updateTrackMeta(id: string, patch: Partial<TrackMeta>) {
+    setMeta(prev => {
+      const merged: TrackMeta = { ...prev[id], ...patch };
+      if (!merged.artist && !merged.album) {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      }
+      return { ...prev, [id]: merged };
+    });
+  }
+
   async function add(files: FileList | null) {
     const additions: Track[] = [];
     for (const f of Array.from(files ?? [])) {
@@ -729,7 +763,28 @@ export default function App() {
     }
     if (!additions.length) return;
     const ids = additions.map(t => t.id);
+    const autoArtist =
+      S.current.view === 'artists' && S.current.selectedArtist && S.current.selectedArtist !== UNKNOWN_ARTIST
+        ? S.current.selectedArtist
+        : '';
+    const autoAlbum =
+      S.current.view === 'albums' && S.current.selectedAlbum && S.current.selectedAlbum !== UNKNOWN_ALBUM
+        ? S.current.selectedAlbum
+        : '';
+
     setLibrary(items => [...items, ...additions]);
+    if (autoArtist || autoAlbum) {
+      setMeta(prev => {
+        const next = { ...prev };
+        for (const t of additions) {
+          next[t.id] = {
+            ...(autoArtist ? { artist: autoArtist } : {}),
+            ...(autoAlbum ? { album: autoAlbum } : {}),
+          };
+        }
+        return next;
+      });
+    }
     if (S.current.view === 'playlists' && S.current.selectedPlaylistId) {
       const targetId = S.current.selectedPlaylistId;
       setPlaylists(items =>
@@ -759,6 +814,12 @@ export default function App() {
     setLibrary(items => items.filter(x => x.id !== id));
     setFavorites(items => items.filter(x => x !== id));
     setRecents(items => items.filter(x => x !== id));
+    setMeta(prev => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     setPlaylists(items => items.map(p => ({ ...p, trackIds: p.trackIds.filter(trackId => trackId !== id) })));
     if (menuTrackId === id) setMenuTrackId(null);
   }
@@ -774,7 +835,10 @@ export default function App() {
     setLibrary([]);
     setFavorites([]);
     setRecents([]);
+    setMeta({});
     setPlaylists(items => items.map(p => ({ ...p, trackIds: [] })));
+    setSelectedArtist(null);
+    setSelectedAlbum(null);
     setPlayerOpen(false);
     setMenuTrackId(null);
     if (ids.length) {
@@ -1083,11 +1147,12 @@ export default function App() {
     save('playlists', playlists);
     save('favorites', favorites);
     save('recents', recents);
+    save('meta', meta);
     save('activePlaylist', activePlaylist);
     save('cur', cur);
     save('repeat', repeat);
     save('shuffle', shuffle);
-  }, [queue, library, playlists, favorites, recents, activePlaylist, cur, repeat, shuffle]);
+  }, [queue, library, playlists, favorites, recents, meta, activePlaylist, cur, repeat, shuffle]);
 
   useEffect(() => {
     if (!isAndroidApp) return;
@@ -1144,13 +1209,15 @@ export default function App() {
   useEffect(() => {
     const t = queue.find(x => x.id === cur) ?? library.find(x => x.id === cur);
     if (t && 'mediaSession' in navigator) {
+      const m = meta[t.id];
       navigator.mediaSession.metadata = new MediaMetadata({
         title: t.name,
-        artist: 'Sawt',
+        artist: m?.artist?.trim() || 'Sawt',
+        album: m?.album?.trim() || '',
         artwork: [{ src: coverUrl || '/icon-512.png', sizes: '512x512', type: coverUrl ? coverType : 'image/png' }],
       });
     }
-  }, [cur, queue, library, coverUrl, coverType]);
+  }, [cur, queue, library, meta, coverUrl, coverType]);
 
   useEffect(() => {
     if (!sleep) return;
@@ -1189,6 +1256,70 @@ export default function App() {
 
   const normalizedQuery = query.trim().toLowerCase();
 
+  const existingArtists = useMemo(() => {
+    const names = new Set<string>();
+    for (const t of library) {
+      const aName = meta[t.id]?.artist?.trim();
+      if (aName) names.add(aName);
+    }
+    return Array.from(names).sort((x, y) => x.localeCompare(y, 'ru', { numeric: true }));
+  }, [library, meta]);
+
+  const existingAlbums = useMemo(() => {
+    const names = new Set<string>();
+    for (const t of library) {
+      const alName = meta[t.id]?.album?.trim();
+      if (alName) names.add(alName);
+    }
+    return Array.from(names).sort((x, y) => x.localeCompare(y, 'ru', { numeric: true }));
+  }, [library, meta]);
+
+  const artistGroups = useMemo(() => {
+    const map = new Map<string, Track[]>();
+    for (const t of library) {
+      const key = meta[t.id]?.artist?.trim() || UNKNOWN_ARTIST;
+      const arr = map.get(key);
+      if (arr) arr.push(t);
+      else map.set(key, [t]);
+    }
+    let list = Array.from(map.entries()).map(([name, tracks]) => ({ name, tracks }));
+    if (normalizedQuery) {
+      list = list.filter(
+        g =>
+          g.name.toLowerCase().includes(normalizedQuery) ||
+          g.tracks.some(t => t.name.toLowerCase().includes(normalizedQuery)),
+      );
+    }
+    return list.sort((x, y) => {
+      if (x.name === UNKNOWN_ARTIST && y.name !== UNKNOWN_ARTIST) return 1;
+      if (y.name === UNKNOWN_ARTIST && x.name !== UNKNOWN_ARTIST) return -1;
+      return x.name.localeCompare(y.name, 'ru', { numeric: true });
+    });
+  }, [library, meta, normalizedQuery]);
+
+  const albumGroups = useMemo(() => {
+    const map = new Map<string, Track[]>();
+    for (const t of library) {
+      const key = meta[t.id]?.album?.trim() || UNKNOWN_ALBUM;
+      const arr = map.get(key);
+      if (arr) arr.push(t);
+      else map.set(key, [t]);
+    }
+    let list = Array.from(map.entries()).map(([name, tracks]) => ({ name, tracks }));
+    if (normalizedQuery) {
+      list = list.filter(
+        g =>
+          g.name.toLowerCase().includes(normalizedQuery) ||
+          g.tracks.some(t => t.name.toLowerCase().includes(normalizedQuery)),
+      );
+    }
+    return list.sort((x, y) => {
+      if (x.name === UNKNOWN_ALBUM && y.name !== UNKNOWN_ALBUM) return 1;
+      if (y.name === UNKNOWN_ALBUM && x.name !== UNKNOWN_ALBUM) return -1;
+      return x.name.localeCompare(y.name, 'ru', { numeric: true });
+    });
+  }, [library, meta, normalizedQuery]);
+
   const visibleTracks = useMemo(() => {
     let base: Track[] = [];
     if (view === 'all') base = library;
@@ -1196,9 +1327,20 @@ export default function App() {
     else if (view === 'recents') base = recents.map(id => byId.get(id)).filter((t): t is Track => !!t);
     else if (view === 'playlists' && selectedPlaylist) {
       base = selectedPlaylist.trackIds.map(id => byId.get(id)).filter((t): t is Track => !!t);
+    } else if (view === 'artists' && selectedArtist !== null) {
+      base = library.filter(t => (meta[t.id]?.artist?.trim() || UNKNOWN_ARTIST) === selectedArtist);
+    } else if (view === 'albums' && selectedAlbum !== null) {
+      base = library.filter(t => (meta[t.id]?.album?.trim() || UNKNOWN_ALBUM) === selectedAlbum);
     }
     const filtered = normalizedQuery
-      ? base.filter(t => t.name.toLowerCase().includes(normalizedQuery))
+      ? base.filter(t => {
+          const m = meta[t.id];
+          return (
+            t.name.toLowerCase().includes(normalizedQuery) ||
+            (m?.artist?.toLowerCase().includes(normalizedQuery) ?? false) ||
+            (m?.album?.toLowerCase().includes(normalizedQuery) ?? false)
+          );
+        })
       : base;
     if (sortMode === 'asc') {
       return [...filtered].sort((x, y) => x.name.localeCompare(y.name, 'ru', { numeric: true }));
@@ -1207,7 +1349,7 @@ export default function App() {
       return [...filtered].sort((x, y) => y.name.localeCompare(x.name, 'ru', { numeric: true }));
     }
     return filtered;
-  }, [view, library, favorites, recents, byId, selectedPlaylist, normalizedQuery, sortMode]);
+  }, [view, library, favorites, recents, byId, selectedPlaylist, selectedArtist, selectedAlbum, meta, normalizedQuery, sortMode]);
 
   const filteredPlaylists = useMemo(
     () => (normalizedQuery ? playlists.filter(p => p.name.toLowerCase().includes(normalizedQuery)) : playlists),
@@ -1217,13 +1359,31 @@ export default function App() {
   const validFavoritesCount = useMemo(() => favorites.filter(id => byId.has(id)).length, [favorites, byId]);
   const validRecentsCount = useMemo(() => recents.filter(id => byId.has(id)).length, [recents, byId]);
 
-  const showTrackSection = view !== 'playlists' || selectedPlaylist !== null;
+  const showTrackSection =
+    view === 'all' ||
+    view === 'favorites' ||
+    view === 'recents' ||
+    (view === 'playlists' && selectedPlaylist !== null) ||
+    (view === 'artists' && selectedArtist !== null) ||
+    (view === 'albums' && selectedAlbum !== null);
+
   const maxDuration = isFinite(time[1]) && time[1] > 0 ? time[1] : 0;
 
   return (
     <div className="min-h-screen bg-[#0f1f24] text-[#e8f0ee]">
       <audio ref={a} />
       <video ref={v} playsInline className="hidden" />
+
+      <datalist id="sawt-artists">
+        {existingArtists.map(name => (
+          <option key={name} value={name} />
+        ))}
+      </datalist>
+      <datalist id="sawt-albums">
+        {existingAlbums.map(name => (
+          <option key={name} value={name} />
+        ))}
+      </datalist>
 
       <main className="mx-auto max-w-xl px-4 pb-28 pt-4">
         {/* Верхняя шапка */}
@@ -1275,7 +1435,7 @@ export default function App() {
             type="text"
             value={query}
             onChange={e => setQuery(e.target.value)}
-            placeholder="Поиск треков и плейлистов..."
+            placeholder="Поиск треков, исполнителей и альбомов..."
             className="h-11 w-full rounded-full bg-[#1d353c] pl-10 pr-10 text-sm text-[#e8f0ee] placeholder:text-white/45"
           />
           {query && (
@@ -1363,11 +1523,11 @@ export default function App() {
 
         {/* Вкладки */}
         <nav className="mb-3 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto">
             <button
               type="button"
               onClick={() => setView('all')}
-              className={`h-9 rounded-full px-4 text-sm font-semibold transition ${
+              className={`h-9 shrink-0 whitespace-nowrap rounded-full px-3.5 text-sm font-semibold transition ${
                 view === 'all' ? 'bg-[#e3b65c] text-[#0f1f24]' : 'bg-transparent text-white/65'
               }`}
             >
@@ -1375,26 +1535,41 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setView('playlists')}
-              className={`h-9 rounded-full px-4 text-sm font-semibold transition ${
-                view === 'playlists' ? 'bg-[#e3b65c] text-[#0f1f24]' : 'bg-transparent text-white/65'
+              onClick={() => {
+                setView('artists');
+                setSelectedArtist(null);
+              }}
+              className={`h-9 shrink-0 whitespace-nowrap rounded-full px-3.5 text-sm font-semibold transition ${
+                view === 'artists' ? 'bg-[#e3b65c] text-[#0f1f24]' : 'bg-transparent text-white/65'
               }`}
             >
-              Плейлисты
+              Исполнители
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setView('albums');
+                setSelectedAlbum(null);
+              }}
+              className={`h-9 shrink-0 whitespace-nowrap rounded-full px-3.5 text-sm font-semibold transition ${
+                view === 'albums' ? 'bg-[#e3b65c] text-[#0f1f24]' : 'bg-transparent text-white/65'
+              }`}
+            >
+              Альбомы
             </button>
           </div>
           {view === 'all' && library.length > 0 && (
             <button
               type="button"
               onClick={clearAll}
-              className="h-8 rounded-full px-2.5 text-xs text-white/45 hover:text-rose-300"
+              className="h-8 shrink-0 rounded-full px-2.5 text-xs text-white/45 hover:text-rose-300"
             >
               Очистить
             </button>
           )}
         </nav>
 
-        {/* Заголовок раздела для Избранных / Недавних / открытого плейлиста */}
+        {/* Заголовки подразделов */}
         {(view === 'favorites' || view === 'recents') && (
           <div className="mb-2 flex items-center gap-2 text-sm text-white/75">
             <button
@@ -1439,6 +1614,38 @@ export default function App() {
                 </svg>
               </button>
             </div>
+          </div>
+        )}
+
+        {view === 'artists' && selectedArtist !== null && (
+          <div className="mb-3 flex items-center justify-between gap-2 rounded-2xl bg-[#1d353c]/70 px-3 py-2.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedArtist(null)}
+                className="shrink-0 rounded-lg bg-[#0f1f24]/60 px-2.5 py-1 text-xs font-medium text-white/85"
+              >
+                ← Назад
+              </button>
+              <span className="truncate font-semibold">{selectedArtist}</span>
+            </div>
+            <span className="shrink-0 text-xs text-white/55">Треков: {visibleTracks.length}</span>
+          </div>
+        )}
+
+        {view === 'albums' && selectedAlbum !== null && (
+          <div className="mb-3 flex items-center justify-between gap-2 rounded-2xl bg-[#1d353c]/70 px-3 py-2.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedAlbum(null)}
+                className="shrink-0 rounded-lg bg-[#0f1f24]/60 px-2.5 py-1 text-xs font-medium text-white/85"
+              >
+                ← Назад
+              </button>
+              <span className="truncate font-semibold">{selectedAlbum}</span>
+            </div>
+            <span className="shrink-0 text-xs text-white/55">Треков: {visibleTracks.length}</span>
           </div>
         )}
 
@@ -1533,6 +1740,108 @@ export default function App() {
           </section>
         )}
 
+        {/* Список исполнителей */}
+        {view === 'artists' && selectedArtist === null && (
+          <section>
+            {artistGroups.length === 0 ? (
+              <p className="py-12 text-center text-sm text-white/50">
+                {library.length
+                  ? 'Исполнители не найдены.'
+                  : 'Добавьте треки, чтобы увидеть исполнителей. Указать исполнителя можно в меню ⋮ у трека.'}
+              </p>
+            ) : (
+              <ul className="space-y-2">
+                {artistGroups.map(g => (
+                  <li
+                    key={g.name}
+                    onClick={() => setSelectedArtist(g.name)}
+                    className="flex cursor-pointer items-center gap-3 rounded-2xl bg-[#1d353c]/75 p-2.5 transition active:bg-[#1d353c]"
+                  >
+                    <div
+                      aria-hidden="true"
+                      className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-white/85"
+                      style={{ background: coverGradient(`artist:${g.name}`) }}
+                    >
+                      <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <circle cx="12" cy="8" r="4" />
+                        <path d="M4 20c1.6-3.8 4.8-5.5 8-5.5s6.4 1.7 8 5.5" />
+                      </svg>
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-semibold">{g.name}</p>
+                      <p className="text-xs text-white/50">Треков: {g.tracks.length}</p>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`Воспроизвести исполнителя ${g.name}`}
+                      onClick={e => {
+                        e.stopPropagation();
+                        void open(g.tracks[0].id, true, 0, g.tracks);
+                      }}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#e3b65c] text-[#0f1f24]"
+                    >
+                      <svg viewBox="0 0 24 24" className="h-4 w-4 translate-x-[1px]" fill="currentColor">
+                        <path d="M6 4l15 8-15 8V4z" />
+                      </svg>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
+
+        {/* Список альбомов */}
+        {view === 'albums' && selectedAlbum === null && (
+          <section>
+            {albumGroups.length === 0 ? (
+              <p className="py-12 text-center text-sm text-white/50">
+                {library.length
+                  ? 'Альбомы не найдены.'
+                  : 'Добавьте треки, чтобы увидеть альбомы. Указать альбом можно в меню ⋮ у трека.'}
+              </p>
+            ) : (
+              <ul className="space-y-2">
+                {albumGroups.map(g => (
+                  <li
+                    key={g.name}
+                    onClick={() => setSelectedAlbum(g.name)}
+                    className="flex cursor-pointer items-center gap-3 rounded-2xl bg-[#1d353c]/75 p-2.5 transition active:bg-[#1d353c]"
+                  >
+                    <div
+                      aria-hidden="true"
+                      className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl text-white/85"
+                      style={{ background: coverGradient(`album:${g.name}`) }}
+                    >
+                      <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <circle cx="12" cy="12" r="9" />
+                        <circle cx="12" cy="12" r="2.5" />
+                      </svg>
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-semibold">{g.name}</p>
+                      <p className="text-xs text-white/50">Треков: {g.tracks.length}</p>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`Воспроизвести альбом ${g.name}`}
+                      onClick={e => {
+                        e.stopPropagation();
+                        void open(g.tracks[0].id, true, 0, g.tracks);
+                      }}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#e3b65c] text-[#0f1f24]"
+                    >
+                      <svg viewBox="0 0 24 24" className="h-4 w-4 translate-x-[1px]" fill="currentColor">
+                        <path d="M6 4l15 8-15 8V4z" />
+                      </svg>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
+
         {/* Панель «В случайном порядке» + список треков */}
         {showTrackSection && (
           <section>
@@ -1577,7 +1886,9 @@ export default function App() {
                       ? 'Здесь появятся треки, которые вы включали.'
                       : view === 'playlists'
                         ? 'В этом плейлисте пока нет треков. Нажмите «+ Треки».'
-                        : 'Добавьте аудиофайлы или ссылку на поток сверху.'}
+                        : view === 'artists' || view === 'albums'
+                          ? 'Здесь пока нет треков.'
+                          : 'Добавьте аудиофайлы или ссылку на поток сверху.'}
               </div>
             ) : (
               <ul className="space-y-1">
@@ -1598,9 +1909,9 @@ export default function App() {
                           {t.name}
                         </p>
                         <p className="flex items-center gap-1.5 text-xs text-white/50">
-                          <span>{trackSubtitle(t)}</span>
+                          <span className="truncate">{trackSubtitle(t, meta)}</span>
                           {isFav && (
-                            <svg viewBox="0 0 24 24" className="h-3 w-3 text-[#d95b83]" fill="currentColor">
+                            <svg viewBox="0 0 24 24" className="h-3 w-3 shrink-0 text-[#d95b83]" fill="currentColor">
                               <path d="M12 21s-7-4.6-9.3-8.7C1 9.1 2.7 5 6.8 5c2.2 0 3.7 1.2 5.2 3 1.5-1.8 3-3 5.2-3 4.1 0 5.8 4.1 4.1 7.3C19 16.4 12 21 12 21Z" />
                             </svg>
                           )}
@@ -1700,7 +2011,7 @@ export default function App() {
       {/* Полноэкранный плеер */}
       {playerOpen && track && (
         <div
-          className="fixed inset-0 z-50 flex flex-col bg-[#0f1f24] px-5 pb-[max(24px,env(safe-area-inset-bottom))] pt-[max(16px,env(safe-area-inset-top))]"
+          className="fixed inset-0 z-50 flex flex-col overflow-y-auto bg-[#0f1f24] px-5 pb-[max(24px,env(safe-area-inset-bottom))] pt-[max(16px,env(safe-area-inset-top))]"
         >
           <div className="mx-auto flex w-full max-w-md flex-1 flex-col">
             <div className="mb-4 flex items-center justify-between">
@@ -1745,7 +2056,7 @@ export default function App() {
               <h2 className="mb-1 line-clamp-2 w-full text-center text-lg font-semibold leading-snug">
                 {track.name}
               </h2>
-              <p className="mb-5 text-xs text-white/50">{trackSubtitle(track)}</p>
+              <p className="mb-5 text-xs text-white/50">{trackSubtitle(track, meta)}</p>
 
               {status && (
                 <p role="status" className="mb-3 w-full rounded-xl bg-amber-500/15 px-3 py-2 text-center text-xs text-amber-200">
@@ -1886,15 +2197,42 @@ export default function App() {
           onClick={() => setMenuTrackId(null)}
         >
           <div
-            className="w-full max-w-xl space-y-3 rounded-t-3xl bg-[#162a30] p-4 pb-[max(20px,env(safe-area-inset-bottom))]"
+            className="max-h-[85vh] w-full max-w-xl space-y-3 overflow-y-auto rounded-t-3xl bg-[#162a30] p-4 pb-[max(20px,env(safe-area-inset-bottom))]"
             onClick={e => e.stopPropagation()}
           >
             <div className="flex items-center gap-3 border-b border-white/10 pb-3">
               <TrackThumb track={menuTrack} revision={coverRevision} className="h-11 w-11 rounded-xl" />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-semibold">{menuTrack.name}</p>
-                <p className="text-xs text-white/50">{trackSubtitle(menuTrack)}</p>
+                <p className="truncate text-xs text-white/50">{trackSubtitle(menuTrack, meta)}</p>
               </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="block text-[11px] text-white/55">Исполнитель</span>
+                <input
+                  type="text"
+                  list="sawt-artists"
+                  maxLength={80}
+                  value={meta[menuTrack.id]?.artist ?? ''}
+                  onChange={e => updateTrackMeta(menuTrack.id, { artist: e.target.value })}
+                  placeholder={UNKNOWN_ARTIST}
+                  className="h-10 w-full rounded-xl bg-[#0f1f24] px-3 text-xs text-[#e8f0ee] placeholder:text-white/35"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="block text-[11px] text-white/55">Альбом</span>
+                <input
+                  type="text"
+                  list="sawt-albums"
+                  maxLength={80}
+                  value={meta[menuTrack.id]?.album ?? ''}
+                  onChange={e => updateTrackMeta(menuTrack.id, { album: e.target.value })}
+                  placeholder={UNKNOWN_ALBUM}
+                  className="h-10 w-full rounded-xl bg-[#0f1f24] px-3 text-xs text-[#e8f0ee] placeholder:text-white/35"
+                />
+              </label>
             </div>
 
             <div className="grid grid-cols-2 gap-2">
@@ -1923,7 +2261,7 @@ export default function App() {
             <div className="space-y-1.5">
               <p className="text-xs font-medium text-white/55">Плейлисты</p>
               {playlists.length === 0 ? (
-                <p className="text-xs text-white/40">Создайте плейлист во вкладке «Плейлисты».</p>
+                <p className="text-xs text-white/40">Создайте плейлист через карточку «Плейлисты».</p>
               ) : (
                 <div className="max-h-40 space-y-1 overflow-auto">
                   {playlists.map(p => {
@@ -2034,6 +2372,8 @@ export default function App() {
               const data = new FormData(form);
               const url = String(data.get('url') ?? '').trim();
               const title = String(data.get('title') ?? '').trim();
+              const rawArtist = String(data.get('artist') ?? '').trim();
+              const rawAlbum = String(data.get('album') ?? '').trim();
               if (!url) return;
               const item: Track = {
                 id: crypto.randomUUID(),
@@ -2041,7 +2381,22 @@ export default function App() {
                 url,
                 video: /\.(mp4|webm|mkv)(\?|$)/i.test(url),
               };
+              const artist =
+                rawArtist ||
+                (view === 'artists' && selectedArtist && selectedArtist !== UNKNOWN_ARTIST ? selectedArtist : '');
+              const album =
+                rawAlbum ||
+                (view === 'albums' && selectedAlbum && selectedAlbum !== UNKNOWN_ALBUM ? selectedAlbum : '');
               setLibrary(items => [...items, item]);
+              if (artist || album) {
+                setMeta(prev => ({
+                  ...prev,
+                  [item.id]: {
+                    ...(artist ? { artist } : {}),
+                    ...(album ? { album } : {}),
+                  },
+                }));
+              }
               if (view === 'playlists' && selectedPlaylistId) {
                 setPlaylists(items =>
                   items.map(p => (p.id === selectedPlaylistId ? { ...p, trackIds: [...p.trackIds, item.id] } : p)),
@@ -2069,6 +2424,24 @@ export default function App() {
               placeholder="Название (необязательно)"
               className="h-11 w-full rounded-xl bg-[#0f1f24] px-3 text-sm text-[#e8f0ee] placeholder:text-white/40"
             />
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                name="artist"
+                type="text"
+                list="sawt-artists"
+                maxLength={80}
+                placeholder="Исполнитель"
+                className="h-10 w-full rounded-xl bg-[#0f1f24] px-3 text-xs text-[#e8f0ee] placeholder:text-white/40"
+              />
+              <input
+                name="album"
+                type="text"
+                list="sawt-albums"
+                maxLength={80}
+                placeholder="Альбом"
+                className="h-10 w-full rounded-xl bg-[#0f1f24] px-3 text-xs text-[#e8f0ee] placeholder:text-white/40"
+              />
+            </div>
             <div className="flex gap-2">
               <button
                 type="submit"
