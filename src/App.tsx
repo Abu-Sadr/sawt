@@ -10,7 +10,8 @@ type Repeat = 'off' | 'all' | 'one';
 type Playlist = { id: string; name: string; trackIds: string[] };
 type AudioTrackInfo = { label: string; language: string; enabled: boolean };
 type VideoWithAudioTracks = HTMLVideoElement & { audioTracks?: ArrayLike<AudioTrackInfo> };
-type NativeMediaControl = { action: 'play' | 'pause' | 'ended' | 'nexttrack' | 'previoustrack' | 'seekto' | 'repeat' | 'shuffle'; position?: number; repeat?: Repeat; shuffle?: boolean };
+type NativeMediaControl = {
+  trackId?: string; action: 'play' | 'pause' | 'ended' | 'nexttrack' | 'previoustrack' | 'seekto' | 'repeat' | 'shuffle'; position?: number; repeat?: Repeat; shuffle?: boolean };
 type NativePlaybackStatus = { title: string; state: string; isPlaying: boolean; position: number; duration: number; error: string; repeat?: Repeat; shuffle?: boolean };
 type NativeMediaPlaybackPlugin = {
   prepare(options: { title: string; position: number; playing: boolean }): Promise<void>;
@@ -22,6 +23,7 @@ type NativeMediaPlaybackPlugin = {
   seekTo(options: { position: number }): Promise<void>;
   setVolume(options: { volume: number }): Promise<void>;
   setModes(options: { repeat: Repeat; shuffle: boolean }): Promise<void>;
+  setQueue(options: { items: { id: string; uri: string; title: string }[] }): Promise<void>;
   stop(): Promise<void>;
   getStatus(): Promise<NativePlaybackStatus & { uri: string }>;
   getLocalFileUri(options: { transferId: string; fileName: string }): Promise<{ uri: string }>;
@@ -118,7 +120,17 @@ export default function App() {
     });
   };
 
-  async function cacheNativeFile(trackId: string, fileName: string): Promise<string> {
+  const cacheJobs = useRef(new Map<string, Promise<string>>());
+  function cacheNativeFile(trackId: string, fileName: string): Promise<string> {
+    let job = cacheJobs.current.get(trackId);
+    if (!job) {
+      job = copyNativeFile(trackId, fileName).finally(() => cacheJobs.current.delete(trackId));
+      cacheJobs.current.set(trackId, job);
+    }
+    return job;
+  }
+
+  async function copyNativeFile(trackId: string, fileName: string): Promise<string> {
     const cached = nativeFileUris.current.get(trackId);
     if (cached) return cached;
     const pending = nativeFileTransfers.current.get(trackId);
@@ -270,6 +282,23 @@ export default function App() {
       if (shouldPlay) start();
     }
   };
+
+  // копируем очередь для системного плеера, чтобы кнопки работали в фоне
+  useEffect(() => {
+    if (!isAndroidApp) return;
+    let stale = false;
+    void (async () => {
+      const items: { id: string; uri: string; title: string }[] = [];
+      for (const t of queue) {
+        const uri = t.url ?? await cacheNativeFile(t.id, t.name).catch(() => '');
+        if (stale) return;
+        if (uri) items.push({ id: t.id, uri, title: t.name });
+        await nativeMediaPlayback.setQueue({ items }).catch(() => {});
+      }
+      if (!queue.length) await nativeMediaPlayback.setQueue({ items }).catch(() => {});
+    })();
+    return () => { stale = true; };
+  }, [queue]);
 
   const returnFromNative = async () => {
     if (!nativeHandoff.current || S.current.queue.find(x => x.id === S.current.cur)?.video) return;
@@ -955,7 +984,15 @@ export default function App() {
     if (!isAndroidApp) return;
     let disposed = false;
     let listener: PluginListenerHandle | undefined;
-    nativeMediaPlayback.addListener('mediaControl', ({ action, position, repeat: nativeRepeat, shuffle: nativeShuffle }) => {
+    nativeMediaPlayback.addListener('mediaControl', ({ action, position, repeat: nativeRepeat, shuffle: nativeShuffle, trackId }) => {
+      if (String(action) === 'trackchange' && trackId) {
+        token.current++;
+        S.current.cur = trackId;
+        nativeHandoffTrack.current = trackId;
+        setCur(trackId);
+        setStatus('');
+        return;
+      }
       const active = act.current;
       if (action === 'repeat') {
         if (nativeRepeat === 'off' || nativeRepeat === 'all' || nativeRepeat === 'one') setRepeat(nativeRepeat);

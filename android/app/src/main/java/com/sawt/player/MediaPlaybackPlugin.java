@@ -57,6 +57,7 @@ public class MediaPlaybackPlugin extends Plugin {
                     if (intent.hasExtra(MediaPlaybackService.EXTRA_SHUFFLE)) {
                         event.put("shuffle", intent.getBooleanExtra(MediaPlaybackService.EXTRA_SHUFFLE, false));
                     }
+                    if (intent.hasExtra("trackId")) event.put("trackId", intent.getStringExtra("trackId"));
                     notifyListeners("mediaControl", event, true);
                 } else if (MediaPlaybackService.ACTION_STATUS.equals(intent.getAction())) {
                     JSObject event = new JSObject();
@@ -73,6 +74,23 @@ public class MediaPlaybackPlugin extends Plugin {
         IntentFilter filter = new IntentFilter(MediaPlaybackService.ACTION_CONTROL);
         filter.addAction(MediaPlaybackService.ACTION_STATUS);
         ContextCompat.registerReceiver(getContext(), statusReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+    }
+
+    @PluginMethod
+    public void setQueue(PluginCall call) {
+        java.util.List<String[]> list = new java.util.ArrayList<>();
+        try {
+            org.json.JSONArray items = call.getArray("items");
+            for (int i = 0; items != null && i < items.length(); i++) {
+                org.json.JSONObject o = items.getJSONObject(i);
+                list.add(new String[] { o.getString("id"), o.getString("uri"), o.getString("title") });
+            }
+        } catch (org.json.JSONException e) {
+            call.reject("Некорректная очередь");
+            return;
+        }
+        MediaPlaybackService.queue = list;
+        call.resolve();
     }
 
     @PluginMethod

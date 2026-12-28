@@ -59,6 +59,43 @@ public class MediaPlaybackService extends Service {
     private static final int NOTIFICATION_ID = 4107;
     private static final long STATUS_INTERVAL_MS = 1000;
 
+    // очередь {id, uri, title}: переключение без участия WebView
+    static volatile java.util.List<String[]> queue = new java.util.ArrayList<>();
+
+    private int queueIndex() {
+        java.util.List<String[]> q = queue;
+        for (int i = 0; i < q.size(); i++) if (q.get(i)[1].equals(sourceUri)) return i;
+        return -1;
+    }
+
+    private boolean skip(int dir, boolean ended) {
+        java.util.List<String[]> q = queue;
+        int i = queueIndex();
+        if (mediaPlayer == null || i < 0) return false;
+        int size = q.size();
+        int n = i + dir;
+        if (shuffleEnabled && size > 1) n = (i + 1 + new java.util.Random().nextInt(size - 1)) % size;
+        else if (ended && "off".equals(repeatMode) && n >= size) return false;
+        String[] next = q.get((n + size) % size);
+        loadSource(startIntent(this, ACTION_LOAD)
+            .putExtra(EXTRA_URI, next[1]).putExtra(EXTRA_TITLE, next[2])
+            .putExtra(EXTRA_VOLUME, volume).putExtra(EXTRA_AUTOPLAY, true));
+        sendBroadcast(new Intent(ACTION_CONTROL).setPackage(getPackageName())
+            .putExtra(EXTRA_CONTROL, "trackchange").putExtra("trackId", next[0]));
+        return true;
+    }
+
+    private void toggleMode(String mode) {
+        if ("shuffle".equals(mode)) shuffleEnabled = !shuffleEnabled;
+        else repeatMode = "off".equals(repeatMode) ? "all" : "all".equals(repeatMode) ? "one" : "off";
+        updatePlayerLooping();
+        persistModes();
+        persistState();
+        sendControl(mode);
+        updateSessionAndNotification();
+        sendStatus();
+    }
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private MediaSessionCompat mediaSession;
     private MediaPlayer mediaPlayer;
@@ -166,12 +203,17 @@ public class MediaPlaybackService extends Service {
 
             @Override
             public void onSkipToNext() {
-                sendControl("nexttrack");
+                if (!skip(1, false)) sendControl("nexttrack");
             }
 
             @Override
             public void onSkipToPrevious() {
-                sendControl("previoustrack");
+                if (!skip(-1, false)) sendControl("previoustrack");
+            }
+
+            @Override
+            public void onCustomAction(String action, android.os.Bundle extras) {
+                toggleMode(action);
             }
 
             @Override
@@ -318,6 +360,7 @@ public class MediaPlaybackService extends Service {
                     startNativePlayback();
                     return;
                 }
+                if (skip(1, true)) return;
                 position = duration;
                 wantsPlay = false;
                 state = "ended";
@@ -582,6 +625,10 @@ public class MediaPlaybackService extends Service {
         mediaSession.setPlaybackState(new PlaybackStateCompat.Builder()
             .setActions(actions)
             .setState(playbackState, position, isPlayingState() ? 1f : 0f)
+            .addCustomAction("shuffle", shuffleEnabled ? "Перемешивание включено" : "Перемешивание выключено",
+                shuffleEnabled ? R.drawable.ic_shuffle_active : R.drawable.ic_shuffle)
+            .addCustomAction("repeat", "Повтор", "one".equals(repeatMode) ? R.drawable.ic_repeat_one_active
+                : "all".equals(repeatMode) ? R.drawable.ic_repeat_active : R.drawable.ic_repeat)
             .build());
         refreshNotification();
     }
