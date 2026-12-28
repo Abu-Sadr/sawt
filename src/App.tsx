@@ -743,7 +743,10 @@ export default function App() {
       return { ...prev, [id]: merged };
     });
   }
-
+  function renameTrack(id: string, name: string) {
+    setLibrary(items => items.map(t => (t.id === id ? { ...t, name } : t)));
+    setQueue(items => items.map(t => (t.id === id ? { ...t, name } : t)));
+  }
   async function add(files: FileList | null) {
     const additions: Track[] = [];
     for (const f of Array.from(files ?? [])) {
@@ -2207,7 +2210,21 @@ export default function App() {
                 <p className="truncate text-xs text-white/50">{trackSubtitle(menuTrack, meta)}</p>
               </div>
             </div>
-
+            <label className="block space-y-1">
+              <span className="block text-[11px] text-white/55">Название</span>
+              <input
+                type="text"
+                maxLength={120}
+                value={menuTrack.name}
+                onChange={e => renameTrack(menuTrack.id, e.target.value)}
+                onBlur={e => {
+                  const trimmed = e.target.value.trim();
+                  if (trimmed !== menuTrack.name) renameTrack(menuTrack.id, trimmed || menuTrack.name);
+                }}
+                placeholder="Название трека"
+                className="h-10 w-full rounded-xl bg-[#0f1f24] px-3 text-xs text-[#e8f0ee] placeholder:text-white/35"
+              />
+            </label>
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1">
                 <span className="block text-[11px] text-white/55">Исполнитель</span>
