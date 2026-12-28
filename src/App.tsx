@@ -1371,7 +1371,9 @@ export default function App() {
     (view === 'albums' && selectedAlbum !== null);
 
   const maxDuration = isFinite(time[1]) && time[1] > 0 ? time[1] : 0;
-
+  const progressPercent = maxDuration > 0
+  ? Math.min(100, Math.max(0, (time[0] / maxDuration) * 100))
+  : 0;
   return (
     <div className="min-h-screen bg-[#0f1f24] text-[#e8f0ee]">
       <audio ref={a} />
@@ -2079,6 +2081,11 @@ export default function App() {
                   disabled={!maxDuration}
                   value={Math.min(time[0], maxDuration || time[0])}
                   onChange={e => seekToPosition(+e.target.value)}
+                  style={{
+
+background: `linear-gradient(to right, #e3b65c 0%, #e3b65c ${progressPercent}%, rgba(255,255,255,0.16) ${progressPercent}%, rgba(255,255,255,0.16) 100%)`
+
+}}
                 />
                 <div className="mt-1.5 flex justify-between text-xs text-white/55">
                   <span>{clock(time[0])}</span>

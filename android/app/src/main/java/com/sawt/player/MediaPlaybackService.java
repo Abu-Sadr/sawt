@@ -749,19 +749,36 @@ public class MediaPlaybackService extends Service {
     public IBinder onBind(Intent intent) {
         return null;
     }
-
     @Override
-    public void onDestroy() {
-        handler.removeCallbacksAndMessages(null);
-        if (!modeSyncOnly) stopNative();
-        if (mediaSession != null) {
-            mediaSession.setActive(false);
-            mediaSession.release();
-            mediaSession = null;
-        }
-        super.onDestroy();
+public void onTaskRemoved(Intent rootIntent) {
+    if (!modeSyncOnly) {
+        stopNative();
     }
 
+    stopForeground(true);
+    foreground = false;
+
+    NotificationManager manager =
+        (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+
+    if (manager != null) {
+        manager.cancel(NOTIFICATION_ID);
+    }
+
+    super.onTaskRemoved(rootIntent);
+    stopSelf();
+}
+    @Override
+public void onDestroy() {
+    handler.removeCallbacksAndMessages(null);
+    if (!modeSyncOnly) stopNative();
+    if (mediaSession != null) {
+        mediaSession.setActive(false);
+        mediaSession.release();
+        mediaSession = null;
+    }
+    super.onDestroy();
+}
     public static Intent startIntent(Context context, String action) {
         return new Intent(context, MediaPlaybackService.class).setAction(action);
     }
