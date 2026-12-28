@@ -1,8 +1,61 @@
 @import "tailwindcss";
-body{background:#0f1f24;color:#e8f0ee;font-family:system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
-button,select,.btn{min-height:44px;padding:0 12px;border-radius:8px;background:#1d353c;cursor:pointer}
-.on{background:#e3b65c;color:#0f1f24}
-input[type=range]{accent-color:#e3b65c}
-input[type=text],input[type=url],input[type=number],dialog select{background:#0f1f24;border:1px solid #3b5a62;border-radius:8px;padding:8px;width:100%}
-dialog{margin:auto;background:#1d353c;color:inherit;border-radius:12px;padding:16px;width:min(92vw,340px)}
-dialog::backdrop{background:#000a}
+
+@layer base {
+  html,
+  body {
+    background: #0f1f24;
+    color: #e8f0ee;
+    font-family: system-ui, -apple-system, sans-serif;
+    min-height: 100%;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  button,
+  select,
+  .btn {
+    cursor: pointer;
+  }
+
+  input[type='range'] {
+    accent-color: #e3b65c;
+  }
+
+  input[type='text'],
+  input[type='url'] {
+    outline: none;
+  }
+}
+
+.sawt-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.sawt-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #e3b65c;
+  border: none;
+}
+
+.sawt-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #e3b65c;
+  border: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  scrollbar-width: none;
+}
