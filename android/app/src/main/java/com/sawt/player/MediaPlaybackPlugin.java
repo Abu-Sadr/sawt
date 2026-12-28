@@ -122,6 +122,22 @@ public class MediaPlaybackPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getLocalFileUri(PluginCall call) {
+        String transferId = safeTransferId(call.getString("transferId"));
+        if (transferId == null) {
+            call.reject("Некорректный идентификатор локального файла.");
+            return;
+        }
+        String extension = fileExtension(call.getString("fileName", "audio.bin"));
+        File file = new File(new File(getContext().getCacheDir(), "sawt-media"), transferId + "." + extension);
+        File complete = new File(file.getPath() + ".complete");
+        JSObject result = new JSObject();
+        result.put("uri", file.isFile() && file.length() > 0 && complete.isFile()
+            ? Uri.fromFile(file).toString() : "");
+        call.resolve(result);
+    }
+
+    @PluginMethod
     public void beginLocalFile(PluginCall call) {
         String transferId = safeTransferId(call.getString("transferId"));
         if (transferId == null) {
@@ -138,6 +154,11 @@ public class MediaPlaybackPlugin extends Plugin {
         try {
             FileOutputStream previous = transferStreams.remove(transferId);
             if (previous != null) previous.close();
+            File complete = new File(file.getPath() + ".complete");
+            if (complete.exists() && !complete.delete()) {
+                call.reject("Не удалось обновить нативный кэш.");
+                return;
+            }
             if (file.exists() && !file.delete()) {
                 call.reject("Не удалось заменить файл в нативном кэше.");
                 return;
@@ -178,6 +199,10 @@ public class MediaPlaybackPlugin extends Plugin {
         }
         try {
             stream.close();
+            if (!new File(file.getPath() + ".complete").createNewFile()) {
+                call.reject("Не удалось отметить готовую копию файла.");
+                return;
+            }
             JSObject result = new JSObject();
             result.put("uri", Uri.fromFile(file).toString());
             call.resolve(result);

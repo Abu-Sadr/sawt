@@ -24,6 +24,7 @@ type NativeMediaPlaybackPlugin = {
   setModes(options: { repeat: Repeat; shuffle: boolean }): Promise<void>;
   stop(): Promise<void>;
   getStatus(): Promise<NativePlaybackStatus & { uri: string }>;
+  getLocalFileUri(options: { transferId: string; fileName: string }): Promise<{ uri: string }>;
   beginLocalFile(options: { transferId: string; fileName: string }): Promise<void>;
   writeLocalFileChunk(options: { transferId: string; data: string }): Promise<void>;
   finishLocalFile(options: { transferId: string }): Promise<{ uri: string }>;
@@ -58,6 +59,7 @@ export default function App() {
   const [dsp, setDsp] = useState<Dsp>(() => load('dsp', { bands: makeBands(10), bass: 0, cut: 90, guard: true, bypass: false }));
   const [direct, setDirect] = useState(() => load('direct', false));
   const [soundOnly, setSoundOnly] = useState(false);
+  const [videoReadyId, setVideoReadyId] = useState('');
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState([0, 0]);
   const [status, setStatus] = useState('');
@@ -78,6 +80,7 @@ export default function App() {
   const nativeHandoff = useRef(false), nativeHandoffElement = useRef<HTMLMediaElement | null>(null);
   const nativeHandoffTrack = useRef(''), nativeTransferToken = useRef(0);
   const nativeLoadPending = useRef(false);
+  const nativeCacheWait = useRef<{ id: string; selection: number; el: HTMLMediaElement } | null>(null);
   const nativeDesiredPlaying = useRef(false);
   const nativeModesReady = useRef(false);
   const nativeFileUris = useRef(new Map<string, string>()), nativeFileTransfers = useRef(new Map<string, Promise<string>>());
@@ -121,11 +124,18 @@ export default function App() {
     if (pending) return pending;
 
     const transfer = (async () => {
+      // Completed native copies survive app restarts until Android clears the cache.
+      const existing = await nativeMediaPlayback.getLocalFileUri({ transferId: trackId, fileName })
+        .catch(() => ({ uri: '' }));
+      if (existing.uri) {
+        nativeFileUris.current.set(trackId, existing.uri);
+        return existing.uri;
+      }
       const file = await getFile(trackId);
       if (!file) throw new Error('Локальный файл не найден в IndexedDB.');
       const transferId = trackId;
       await nativeMediaPlayback.beginLocalFile({ transferId, fileName });
-      const chunkSize = 256 * 1024;
+      const chunkSize = 1024 * 1024;
       for (let offset = 0; offset < file.size; offset += chunkSize) {
         const bytes = new Uint8Array(await file.slice(offset, offset + chunkSize).arrayBuffer());
         await nativeMediaPlayback.writeLocalFileChunk({ transferId, data: bytesToBase64(bytes) });
@@ -167,8 +177,34 @@ export default function App() {
       else await nativeMediaPlayback.pause();
       return;
     }
+    if (!t.url && !nativeFileUris.current.has(trackId)) {
+      // Keep the WebView playing while the full local file is copied.
+      // Only hand off after the copy is ready and the app is in the background.
+      playIntent.current = shouldPlay;
+      if (shouldPlay && el.paused) void el.play().catch(() => { /* WebView may be suspended */ });
+      const selection = token.current;
+      const waiting = nativeCacheWait.current;
+      if (waiting?.id === trackId && waiting.selection === selection && waiting.el === el) return;
+      const wait = { id: trackId, selection, el };
+      nativeCacheWait.current = wait;
+      try {
+        await cacheNativeFile(trackId, t.name);
+        if (nativeCacheWait.current !== wait || token.current !== selection ||
+            S.current.cur !== trackId || act.current !== el ||
+            !document.hidden || !playIntent.current) return;
+        void startNativePlayback(el, el.currentTime, true);
+      } catch (error) {
+        if (nativeCacheWait.current === wait && token.current === selection) {
+          setStatus(`Не удалось подготовить фоновую копию: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      } finally {
+        if (nativeCacheWait.current === wait) nativeCacheWait.current = null;
+      }
+      return;
+    }
     const my = ++nativeTransferToken.current;
     nativeHandoff.current = true;
+    setVideoReadyId('');
     nativeLoadPending.current = true;
     nativeDesiredPlaying.current = shouldPlay;
     nativeHandoffElement.current = el;
@@ -180,7 +216,7 @@ export default function App() {
       el.pause();
     }
     try {
-      const uri = t.url ?? await cacheNativeFile(t.id, t.name);
+      const uri = t.url ?? nativeFileUris.current.get(t.id)!;
       if (my !== nativeTransferToken.current || S.current.cur !== trackId) return;
       const startAfterLoad = nativeDesiredPlaying.current;
       await nativeMediaPlayback.load({
@@ -211,12 +247,26 @@ export default function App() {
     }
   };
 
-  const restoreWebPlayback = (el: HTMLMediaElement, shouldPlay: boolean) => {
+  function watchVideoFrame(video: HTMLMediaElement, trackId: string, generation: number) {
+    const ready = () => {
+      if (generation === token.current && act.current === video &&
+          S.current.cur === trackId && !nativeHandoff.current &&
+          video.currentSrc === video.src && video.readyState >= 2) {
+        setVideoReadyId(trackId);
+      }
+    };
+    video.onloadeddata = ready;
+    video.oncanplay = ready;
+  }
+
+  const restoreWebPlayback = (el: HTMLMediaElement, shouldPlay: boolean, position = el.currentTime) => {
     const track = S.current.queue.find(t => t.id === S.current.cur);
-    if (track?.video && !S.current.soundOnly && el !== v.current && v.current) {
-      switchMedia(v.current, shouldPlay);
-    } else if (shouldPlay) {
-      start();
+    if (track?.video && !S.current.soundOnly && !document.hidden && v.current) {
+      // Rebind even when the previous handoff used the video element.
+      switchMedia(v.current, shouldPlay, position);
+    } else {
+      if (Number.isFinite(position)) el.currentTime = position;
+      if (shouldPlay) start();
     }
   };
 
@@ -266,11 +316,11 @@ export default function App() {
       nativeHandoffTrack.current = '';
       nativeLoadPending.current = false;
       if (!el || el !== act.current || trackId !== S.current.cur) return;
-      if (Number.isFinite(status.position)) el.currentTime = status.position;
-      setTime([el.currentTime, status.duration || el.duration || 0]);
+      const position = Number.isFinite(status.position) ? status.position : el.currentTime;
+      setTime([position, status.duration || el.duration || 0]);
       playIntent.current = shouldPlay;
       setPlaying(shouldPlay);
-      restoreWebPlayback(el, shouldPlay);
+      restoreWebPlayback(el, shouldPlay, position);
     } catch {
       setStatus('Не удалось синхронизировать позицию нативного плеера.');
     }
@@ -299,7 +349,7 @@ export default function App() {
       void nativeMediaPlayback.play().then(() => setPlaying(true)).catch(() => setStatus('Нативный MediaPlayer не смог продолжить воспроизведение.'));
       return;
     }
-    if (isAndroidApp && (document.hidden || S.current.soundOnly)) {
+    if (isAndroidApp && document.hidden) {
       void startNativePlayback(el, el.currentTime, true);
       return;
     }
@@ -329,24 +379,29 @@ export default function App() {
     });
   };
 
-  function switchMedia(target: HTMLMediaElement, play: boolean) {
+  function switchMedia(target: HTMLMediaElement, play: boolean, position?: number) {
     const current = act.current;
-    if (!current || current === target) return;
+    if (!current || (current === target && position === undefined)) return;
     const t = S.current.queue.find(x => x.id === S.current.cur);
-    const source = current.currentSrc || current.src;
+    // currentSrc can still refer to the previous resource during a load.
+    const source = t && (t.url ?? urls.current.get(t.id));
     if (!source || !t) return;
-    const at = current.currentTime;
+    const at = position ?? current.currentTime;
     const my = ++token.current;
     positionReady.current = false;
     playIntent.current = play;
+    setVideoReadyId('');
     act.current = null;
     [a.current, d.current, v.current].forEach(media => {
       if (!media) return;
       media.onloadedmetadata = null;
+      media.onloadeddata = null;
+      media.oncanplay = null;
       media.pause();
     });
     setPlaying(false);
     act.current = target;
+    if (target === v.current) watchVideoFrame(target, t.id, my);
     target.volume = S.current.volume;
     if (target === a.current && t.url) target.crossOrigin = 'anonymous'; else target.removeAttribute('crossorigin');
     target.onloadedmetadata = () => {
@@ -397,6 +452,7 @@ export default function App() {
       return;
     }
     if (!el) return;
+    playIntent.current = false;
     if (el.paused) {
       recordPause(`${reason}: уже на паузе`, el);
       return;
@@ -430,7 +486,7 @@ export default function App() {
         pendingNotificationControl.current = null;
         setStatus('Нативный MediaPlayer не смог продолжить воспроизведение.');
       });
-    } else if (isAndroidApp && active) {
+    } else if (isAndroidApp && active && document.hidden) {
       void startNativePlayback(active, active.currentTime, true);
     } else if (active && document.hidden && active === v.current) {
       switchMedia(d.current!, true);
@@ -487,6 +543,7 @@ export default function App() {
     }
     positionReady.current = false;
     S.current.cur = id; setCur(id);
+    setVideoReadyId('');
     if (isAndroidApp && !t.url) {
       void cacheNativeFile(t.id, t.name).catch(error => {
         setStatus(`Нативная копия файла не подготовлена: ${error instanceof Error ? error.message : String(error)}`);
@@ -497,8 +554,14 @@ export default function App() {
     [a.current, d.current, v.current].forEach(media => {
       if (!media) return;
       media.onloadedmetadata = null;
+      media.onloadeddata = null;
+      media.oncanplay = null;
       media.pause();
     });
+    if (v.current?.hasAttribute('src')) {
+      v.current.removeAttribute('src');
+      v.current.load();
+    }
     setPlaying(false);
     let url = t.url ?? urls.current.get(id);
     if (!url) {
@@ -511,13 +574,8 @@ export default function App() {
       ? v.current!
       : document.hidden || S.current.direct || (t.video && S.current.soundOnly)
         ? d.current! : a.current!;
-    // A hidden video can retain its last frame and source while audio plays.
-    // Clear it before selecting another source in an audio-only element.
-    if (el !== v.current && v.current?.hasAttribute('src')) {
-      v.current.removeAttribute('src');
-      v.current.load();
-    }
     act.current = el;
+    if (el === v.current) watchVideoFrame(el, id, my);
     setStatus('');
     if (el === a.current && t.url) el.crossOrigin = 'anonymous'; else el.removeAttribute('crossorigin');
     if (el === v.current) {
@@ -842,7 +900,8 @@ export default function App() {
       } else if (active && active !== v.current && t?.video && !S.current.soundOnly) {
         switchMedia(v.current!, playIntent.current || !active.paused);
       }
-      if (act.current && !act.current.paused) resume();
+      if (isAndroidApp && act.current?.paused && playIntent.current) start();
+      else if (act.current && !act.current.paused) resume();
     };
     const bye = (e: PageTransitionEvent) => { if (!e.persisted) urls.current.forEach(url => URL.revokeObjectURL(url)); };
     document.addEventListener('visibilitychange', wake); document.addEventListener('pointerdown', resume); window.addEventListener('pagehide', bye);
@@ -1034,7 +1093,8 @@ export default function App() {
   return <main className="mx-auto max-w-xl space-y-4 p-4">
     <h1 className="text-2xl font-bold">Sawt</h1>
     <audio ref={a} /><audio ref={d} />
-    <video ref={v} playsInline controls className={track?.video && !soundOnly ? 'w-full rounded-lg' : 'hidden'}>{subs && <track key={subs} src={subs} kind="subtitles" default />}</video>
+    <video ref={v} playsInline controls className={track?.video && !soundOnly
+      ? `w-full rounded-lg ${videoReadyId === cur ? '' : 'invisible'}` : 'hidden'}>{subs && <track key={subs} src={subs} kind="subtitles" default />}</video>
     {track && <div className="flex items-center gap-3">
       {coverUrl
         ? <img src={coverUrl} alt={`Обложка: ${track.name}`} className="h-16 w-16 rounded object-cover" />
@@ -1078,8 +1138,6 @@ export default function App() {
           setSoundOnly(next);
           if (isAndroidApp && nativeHandoff.current) {
             if (!next) void returnFromNative(true);
-          } else if (active && isAndroidApp && next && !active.paused) {
-            void startNativePlayback(active, active.currentTime, true);
           } else if (active) {
             switchMedia(next ? d.current! : v.current!, !active.paused);
           } else reload();
