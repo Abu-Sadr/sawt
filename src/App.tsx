@@ -10,8 +10,7 @@ type Repeat = 'off' | 'all' | 'one';
 type Playlist = { id: string; name: string; trackIds: string[] };
 type AudioTrackInfo = { label: string; language: string; enabled: boolean };
 type VideoWithAudioTracks = HTMLVideoElement & { audioTracks?: ArrayLike<AudioTrackInfo> };
-type NativeMediaControl = {
-  trackId?: string; action: 'play' | 'pause' | 'ended' | 'nexttrack' | 'previoustrack' | 'seekto' | 'repeat' | 'shuffle'; position?: number; repeat?: Repeat; shuffle?: boolean };
+type NativeMediaControl = { action: 'play' | 'pause' | 'ended' | 'nexttrack' | 'previoustrack' | 'seekto' | 'repeat' | 'shuffle'; position?: number; repeat?: Repeat; shuffle?: boolean };
 type NativePlaybackStatus = { title: string; state: string; isPlaying: boolean; position: number; duration: number; error: string; repeat?: Repeat; shuffle?: boolean };
 type NativeMediaPlaybackPlugin = {
   prepare(options: { title: string; position: number; playing: boolean }): Promise<void>;
@@ -23,7 +22,6 @@ type NativeMediaPlaybackPlugin = {
   seekTo(options: { position: number }): Promise<void>;
   setVolume(options: { volume: number }): Promise<void>;
   setModes(options: { repeat: Repeat; shuffle: boolean }): Promise<void>;
-  setQueue(options: { items: { id: string; uri: string; title: string }[] }): Promise<void>;
   stop(): Promise<void>;
   getStatus(): Promise<NativePlaybackStatus & { uri: string }>;
   getLocalFileUri(options: { transferId: string; fileName: string }): Promise<{ uri: string }>;
@@ -120,17 +118,7 @@ export default function App() {
     });
   };
 
-  const cacheJobs = useRef(new Map<string, Promise<string>>());
-  function cacheNativeFile(trackId: string, fileName: string): Promise<string> {
-    let job = cacheJobs.current.get(trackId);
-    if (!job) {
-      job = copyNativeFile(trackId, fileName).finally(() => cacheJobs.current.delete(trackId));
-      cacheJobs.current.set(trackId, job);
-    }
-    return job;
-  }
-
-  async function copyNativeFile(trackId: string, fileName: string): Promise<string> {
+  async function cacheNativeFile(trackId: string, fileName: string): Promise<string> {
     const cached = nativeFileUris.current.get(trackId);
     if (cached) return cached;
     const pending = nativeFileTransfers.current.get(trackId);
@@ -282,23 +270,6 @@ export default function App() {
       if (shouldPlay) start();
     }
   };
-
-  // копируем очередь для системного плеера, чтобы кнопки работали в фоне
-  useEffect(() => {
-    if (!isAndroidApp) return;
-    let stale = false;
-    void (async () => {
-      const items: { id: string; uri: string; title: string }[] = [];
-      for (const t of queue) {
-        const uri = t.url ?? await cacheNativeFile(t.id, t.name).catch(() => '');
-        if (stale) return;
-        if (uri) items.push({ id: t.id, uri, title: t.name });
-        await nativeMediaPlayback.setQueue({ items }).catch(() => {});
-      }
-      if (!queue.length) await nativeMediaPlayback.setQueue({ items }).catch(() => {});
-    })();
-    return () => { stale = true; };
-  }, [queue]);
 
   const returnFromNative = async () => {
     if (!nativeHandoff.current || S.current.queue.find(x => x.id === S.current.cur)?.video) return;
@@ -984,15 +955,7 @@ export default function App() {
     if (!isAndroidApp) return;
     let disposed = false;
     let listener: PluginListenerHandle | undefined;
-    nativeMediaPlayback.addListener('mediaControl', ({ action, position, repeat: nativeRepeat, shuffle: nativeShuffle, trackId }) => {
-      if (String(action) === 'trackchange' && trackId) {
-        token.current++;
-        S.current.cur = trackId;
-        nativeHandoffTrack.current = trackId;
-        setCur(trackId);
-        setStatus('');
-        return;
-      }
+    nativeMediaPlayback.addListener('mediaControl', ({ action, position, repeat: nativeRepeat, shuffle: nativeShuffle }) => {
       const active = act.current;
       if (action === 'repeat') {
         if (nativeRepeat === 'off' || nativeRepeat === 'all' || nativeRepeat === 'one') setRepeat(nativeRepeat);
@@ -1183,16 +1146,12 @@ export default function App() {
       <button className="on" aria-label="Играть или пауза" onClick={() => playing ? pauseByUser('кнопка UI') : nativeHandoff.current ? playFromControl('MediaSession') : act.current ? start() : queue.length ? void open(cur || queue[0].id, true) : undefined}>{playing ? '⏸' : '▶'}</button>
       <button aria-label="Дальше" onClick={() => step(1)}>⏭</button>
       <button className={shuffle ? 'on' : ''} aria-label="Вперемешку" aria-pressed={shuffle} onClick={() => setShuffle(!shuffle)}>
-        <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="m18 14 4 4-4 4" /><path d="M2 18h2.5a6 6 0 0 0 4.2-1.7L17.3 7.7A6 6 0 0 1 21.5 6H22" />
-          <path d="m18 2 4 4-4 4" /><path d="M2 6h2.5a6 6 0 0 1 4.2 1.7l1.5 1.5m4 4 1.1 1.1a6 6 0 0 0 4.2 1.7H22" />
-        </svg>
-      </button>
-      <button className={repeat !== 'off' ? 'on' : ''} aria-label={repeat === 'one' ? 'Повтор одного трека' : repeat === 'all' ? 'Повтор плейлиста' : 'Повтор выключен'} aria-pressed={repeat !== 'off'} onClick={() => setRepeat(repeat === 'off' ? 'all' : repeat === 'all' ? 'one' : 'off')}>
-        <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="m17 2 4 4-4 4" /><path d="M3 11V9a3 3 0 0 1 3-3h15" />
-          <path d="m7 22-4-4 4-4" /><path d="M21 13v2a3 3 0 0 1-3 3H3" />
-          {repeat === 'one' && <text x="10" y="15" fill="currentColor" stroke="none" fontSize="8" fontWeight="bold">1</text>}
+       <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M16 3h5v5" />
+          <path d="M4 20 21 3" />
+          <path d="M21 16v5h-5" />
+          <path d="M15 15l6 6" />
+          <path d="M4 4l5 5" />
         </svg>
       </button>
       <select value={sleep} onChange={e => setSleep(+e.target.value)}>{[0, 10, 20, 30, 60].map(m => <option key={m} value={m}>{m ? `Сон: ${m} мин` : 'Таймер сна'}</option>)}</select>

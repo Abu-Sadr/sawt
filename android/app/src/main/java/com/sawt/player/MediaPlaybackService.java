@@ -649,7 +649,7 @@ public class MediaPlaybackService extends Service {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_sawt_play)
             .setContentTitle(title)
             .setContentText("Sawt")
             .setContentIntent(contentIntent)
