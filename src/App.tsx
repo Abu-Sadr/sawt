@@ -1147,11 +1147,10 @@ export default function App() {
       <button aria-label="Дальше" onClick={() => step(1)}>⏭</button>
       <button className={shuffle ? 'on' : ''} aria-label="Вперемешку" aria-pressed={shuffle} onClick={() => setShuffle(!shuffle)}>
        <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M16 3h5v5" />
-          <path d="M4 20 21 3" />
-          <path d="M21 16v5h-5" />
-          <path d="M15 15l6 6" />
-          <path d="M4 4l5 5" />
+          <path d="M3 17h4l10-10h4" />
+          <path d="M3 7h4l10 10h4" />
+          <path d="m18 4 3 3-3 3" />
+          <path d="m18 14 3 3-3 3" />
         </svg>
       </button>
       <select value={sleep} onChange={e => setSleep(+e.target.value)}>{[0, 10, 20, 30, 60].map(m => <option key={m} value={m}>{m ? `Сон: ${m} мин` : 'Таймер сна'}</option>)}</select>
