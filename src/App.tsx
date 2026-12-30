@@ -1772,18 +1772,6 @@ export default function App() {
                 </select>
               </div>
 
-              <label className="block w-full text-xs text-white/65">
-                Громкость
-                <input
-                  type="range"
-                  className="mt-1 w-full"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={volume}
-                  onChange={e => setVolume(+e.target.value)}
-                />
-              </label>
             </div>
           </div>
         </div>
