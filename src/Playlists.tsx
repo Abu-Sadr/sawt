@@ -5,7 +5,7 @@ type Playlist = { id: string; name: string; trackIds: string[] };
 type Screen = 'list' | 'detail' | 'form';
 
 type Props = {
-  dialogRef: RefObject<HTMLDialogElement | null>;
+  dialogRef: RefObject<HTMLDialogElement>;
   playlists: Playlist[];
   setPlaylists: Dispatch<SetStateAction<Playlist[]>>;
   library: Track[];
