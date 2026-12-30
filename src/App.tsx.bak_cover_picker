@@ -152,6 +152,9 @@ export default function App() {
   const [coverUrl, setCoverUrl] = useState('');
   const [coverType, setCoverType] = useState('image/png');
   const [coverRevision, setCoverRevision] = useState(0);
+  const [coverPickerTrackId, setCoverPickerTrackId] = useState<string | null>(null);
+  const [coverPickerHasCustom, setCoverPickerHasCustom] = useState(false);
+  const coverDlg = useRef<HTMLDialogElement>(null);
   const [, setAudioTrackOptions] = useState<{ index: number; label: string }[]>([]);
   const [, setSelectedAudioTrack] = useState('-1');
   const a = useRef<HTMLAudioElement>(null), d = useRef<HTMLAudioElement>(null), v = useRef<HTMLVideoElement>(null);
@@ -926,6 +929,18 @@ export default function App() {
     }
   }
 
+  async function resetTrackCover(id: string) {
+    try {
+      await delCover(id);
+      setCoverRevision(value => value + 1);
+      setStatus('');
+      return true;
+    } catch (error) {
+      setStatus(`Не удалось сбросить обложку: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  }
+
   async function setTrackCover(id: string, file?: File) {
     if (!file) return false;
     const extMatch = file.name.toLowerCase().match(/\.(png|jpe?g|webp|gif|bmp|avif|heic|heif)$/);
@@ -1238,6 +1253,24 @@ export default function App() {
       if (url) URL.revokeObjectURL(url);
     };
   }, [cur, coverRevision]);
+  useEffect(() => {
+    const dlg = coverDlg.current;
+    if (!dlg) return;
+    if (coverPickerTrackId) {
+      let cancelled = false;
+      setCoverPickerHasCustom(false);
+      if (!dlg.open) dlg.showModal();
+      getCover(coverPickerTrackId)
+        .then(blob => {
+          if (!cancelled) setCoverPickerHasCustom(Boolean(blob));
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (dlg.open) dlg.close();
+  }, [coverPickerTrackId, coverRevision]);
   useEffect(() => {
     const t = queue.find(x => x.id === cur);
     if (t && 'mediaSession' in navigator) {
@@ -2069,10 +2102,13 @@ export default function App() {
                   ) : (
                     <span className="min-w-0 flex-1 truncate text-sm">{t.name}</span>
                   )}
-                  <label className="cursor-pointer rounded-lg bg-[#1d353c] px-3 py-1.5 text-xs font-medium text-[#e8f0ee]">
+                  <button
+                    type="button"
+                    onClick={() => setCoverPickerTrackId(t.id)}
+                    className="cursor-pointer rounded-lg bg-[#1d353c] px-3 py-1.5 text-xs font-medium text-[#e8f0ee]"
+                  >
                     Обложка
-                    <input hidden type="file" accept="image/*" onChange={e => { const input = e.currentTarget; const file = input.files?.[0]; if (!file) return; void setTrackCover(t.id, file).finally(() => { input.value = ''; }); }} />
-                  </label>
+                  </button>
                 </li>
               ))}
             </ul>
@@ -2082,6 +2118,103 @@ export default function App() {
           {!selectedPlaylist && library.length > 0 && <p className="text-xs text-white/55">Выберите плейлист, чтобы добавлять и удалять в нём треки.</p>}
           <button type="button" onClick={() => playlistDlg.current?.close()} className="!h-10 w-full !rounded-xl !bg-white/10 !py-0 !text-sm font-medium !text-[#e8f0ee]">Готово</button>
         </div>
+      </dialog>
+          <dialog
+        ref={coverDlg}
+        onCancel={() => setCoverPickerTrackId(null)}
+        onClose={() => setCoverPickerTrackId(null)}
+        onClick={e => { if (e.target === e.currentTarget) e.currentTarget.close(); }}
+        className="m-auto w-[calc(100%-32px)] max-w-sm rounded-3xl border border-white/10 bg-[#162a30] p-0 text-[#e8f0ee] shadow-2xl backdrop:bg-black/65"
+      >
+        {coverPickerTrackId && (
+          <div className="space-y-4 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold">Выбор обложки</h2>
+                <p className="truncate text-xs text-white/55">
+                  {(library.find(x => x.id === coverPickerTrackId) ?? queue.find(x => x.id === coverPickerTrackId))?.name ?? ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Закрыть выбор обложки"
+                onClick={() => coverDlg.current?.close()}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/10 text-sm text-white/80"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = coverPickerTrackId;
+                  void resetTrackCover(targetId).finally(() => coverDlg.current?.close());
+                }}
+                className={`flex flex-col items-center gap-2 rounded-2xl bg-[#0f1f24] p-2.5 text-center transition ${
+                  !coverPickerHasCustom ? 'ring-2 ring-[#e3b65c]' : 'ring-1 ring-white/10'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="block aspect-square w-full overflow-hidden rounded-xl"
+                  style={{ background: SAWT_DEFAULT_COVER_BG }}
+                >
+                  <SawtRecordCover />
+                </span>
+                <span className="text-xs font-medium text-[#e8f0ee]">По умолчанию</span>
+              </button>
+
+              <label
+                className={`flex cursor-pointer flex-col items-center gap-2 rounded-2xl bg-[#0f1f24] p-2.5 text-center transition ${
+                  coverPickerHasCustom ? 'ring-2 ring-[#e3b65c]' : 'ring-1 ring-white/10'
+                }`}
+              >
+                <span className="flex aspect-square w-full items-center justify-center rounded-xl bg-[#1d353c] text-white/80">
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 24 24"
+                    className="h-9 w-9 shrink-0"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <rect x="3" y="3" width="18" height="18" rx="3" />
+                    <circle cx="9" cy="9" r="1.5" fill="currentColor" stroke="none" />
+                    <path d="m21 15-4.5-4.5L7 20" />
+                  </svg>
+                </span>
+                <span className="text-xs font-medium text-[#e8f0ee]">Из галереи</span>
+                <input
+                  hidden
+                  type="file"
+                  accept="image/*"
+                  onChange={e => {
+                    const input = e.currentTarget;
+                    const file = input.files?.[0];
+                    const targetId = coverPickerTrackId;
+                    if (!file) return;
+                    void setTrackCover(targetId, file).finally(() => {
+                      input.value = '';
+                      coverDlg.current?.close();
+                    });
+                  }}
+                />
+              </label>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => coverDlg.current?.close()}
+              className="!h-10 w-full !rounded-xl !bg-white/10 !py-0 !text-sm font-medium !text-[#e8f0ee]"
+            >
+              Отмена
+            </button>
+          </div>
+        )}
       </dialog>
     </main>
   );
