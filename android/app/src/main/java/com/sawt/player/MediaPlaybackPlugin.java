@@ -78,18 +78,10 @@ public class MediaPlaybackPlugin extends Plugin {
 
     @PluginMethod
     public void setQueue(PluginCall call) {
-        java.util.List<String[]> list = new java.util.ArrayList<>();
-        try {
-            org.json.JSONArray items = call.getArray("items");
-            for (int i = 0; items != null && i < items.length(); i++) {
-                org.json.JSONObject o = items.getJSONObject(i);
-                list.add(new String[] { o.getString("id"), o.getString("uri"), o.getString("title") });
-            }
-        } catch (org.json.JSONException e) {
-            call.reject("Некорректная очередь");
-            return;
-        }
-        MediaPlaybackService.queue = list;
+        com.getcapacitor.JSArray items = call.getArray("items");
+        String json = items == null ? "[]" : items.toString();
+        getContext().getSharedPreferences("sawt-queue", android.content.Context.MODE_PRIVATE).edit().putString("items", json).apply();
+        MediaPlaybackService.queue = MediaPlaybackService.readQueue(json);
         call.resolve();
     }
 

@@ -1,61 +1,8 @@
 @import "tailwindcss";
-
-@layer base {
-  html,
-  body {
-    background: #0f1f24;
-    color: #e8f0ee;
-    font-family: system-ui, -apple-system, sans-serif;
-    min-height: 100%;
-    padding-top: env(safe-area-inset-top);
-    padding-bottom: env(safe-area-inset-bottom);
-  }
-
-  button,
-  select,
-  .btn {
-    cursor: pointer;
-  }
-
-  input[type='range'] {
-    accent-color: #e3b65c;
-  }
-
-  input[type='text'],
-  input[type='url'] {
-    outline: none;
-  }
-}
-
-.sawt-range {
-  -webkit-appearance: none;
-  appearance: none;
-  height: 5px;
-  border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.16);
-}
-
-.sawt-range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 9999px;
-  background: #e3b65c;
-  border: none;
-}
-
-.sawt-range::-moz-range-thumb {
-  width: 14px;
-  height: 14px;
-  border-radius: 9999px;
-  background: #e3b65c;
-  border: none;
-}
-
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
-}
-.no-scrollbar {
-  scrollbar-width: none;
-}
+body{background:#fff;color:#161616;font-family:system-ui,sans-serif;padding-top:env(safe-area-inset-top)}
+button,select,.btn{min-height:44px;padding:0 12px;border-radius:14px;background:#f0f0f2;cursor:pointer}
+.on{background:#111;color:#fff}
+input[type=range]{accent-color:#4a3fa0}
+input[type=text],input[type=url],dialog select{border:1px solid #ccc;border-radius:8px;padding:8px;width:100%}
+dialog{margin:auto;background:#fff;color:inherit;border-radius:16px;padding:16px;width:min(92vw,340px)}
+dialog::backdrop{background:#0008}

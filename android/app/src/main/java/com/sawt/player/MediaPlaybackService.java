@@ -63,9 +63,26 @@ public class MediaPlaybackService extends Service {
     static volatile java.util.List<String[]> queue = new java.util.ArrayList<>();
 
     private int queueIndex() {
+        if (queue.isEmpty()) queue = readQueue(getSharedPreferences("sawt-queue", MODE_PRIVATE).getString("items", "[]"));
         java.util.List<String[]> q = queue;
         for (int i = 0; i < q.size(); i++) if (q.get(i)[1].equals(sourceUri)) return i;
+        String current = getSharedPreferences("sawt-queue", MODE_PRIVATE).getString("title", "");
+        for (int i = 0; i < q.size(); i++) if (q.get(i)[2].equals(current)) return i;
         return -1;
+    }
+
+    static java.util.List<String[]> readQueue(String json) {
+        java.util.List<String[]> list = new java.util.ArrayList<>();
+        try {
+            org.json.JSONArray items = new org.json.JSONArray(json);
+            for (int i = 0; i < items.length(); i++) {
+                org.json.JSONObject o = items.getJSONObject(i);
+                list.add(new String[] { o.getString("id"), o.getString("uri"), o.getString("title") });
+            }
+        } catch (org.json.JSONException e) {
+            list.clear();
+        }
+        return list;
     }
 
     private boolean skip(int dir, boolean ended) {
@@ -320,6 +337,7 @@ public class MediaPlaybackService extends Service {
     private void loadSource(Intent intent) {
         releasePlayer();
         sourceUri = intent.getStringExtra(EXTRA_URI);
+        getSharedPreferences("sawt-queue", MODE_PRIVATE).edit().putString("title", intent.getStringExtra(EXTRA_TITLE)).apply();
         title = intent.getStringExtra(EXTRA_TITLE) == null ? "Sawt" : intent.getStringExtra(EXTRA_TITLE);
         position = Math.max(0, intent.getLongExtra(EXTRA_POSITION, 0));
         wantsPlay = intent.getBooleanExtra(EXTRA_AUTOPLAY, true);
@@ -749,36 +767,19 @@ public class MediaPlaybackService extends Service {
     public IBinder onBind(Intent intent) {
         return null;
     }
+
     @Override
-public void onTaskRemoved(Intent rootIntent) {
-    if (!modeSyncOnly) {
-        stopNative();
+    public void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
+        if (!modeSyncOnly) stopNative();
+        if (mediaSession != null) {
+            mediaSession.setActive(false);
+            mediaSession.release();
+            mediaSession = null;
+        }
+        super.onDestroy();
     }
 
-    stopForeground(true);
-    foreground = false;
-
-    NotificationManager manager =
-        (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-
-    if (manager != null) {
-        manager.cancel(NOTIFICATION_ID);
-    }
-
-    super.onTaskRemoved(rootIntent);
-    stopSelf();
-}
-    @Override
-public void onDestroy() {
-    handler.removeCallbacksAndMessages(null);
-    if (!modeSyncOnly) stopNative();
-    if (mediaSession != null) {
-        mediaSession.setActive(false);
-        mediaSession.release();
-        mediaSession = null;
-    }
-    super.onDestroy();
-}
     public static Intent startIntent(Context context, String action) {
         return new Intent(context, MediaPlaybackService.class).setAction(action);
     }
