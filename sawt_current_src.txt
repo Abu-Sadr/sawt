@@ -1,0 +1,2967 @@
+﻿===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\src\App.tsx =====
+import { useEffect, useRef, useState } from 'react';
+import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+import { load, save, getFile, putFile, delFile, getCover, putCover, delCover, delFiles, type Track } from './storage';
+
+type Repeat = 'off' | 'all' | 'one';
+type Playlist = { id: string; name: string; trackIds: string[] };
+type AudioTrackInfo = { label: string; language: string; enabled: boolean };
+type VideoWithAudioTracks = HTMLVideoElement & { audioTracks?: ArrayLike<AudioTrackInfo> };
+type NativeMediaControl = {
+  trackId?: string; action: 'play' | 'pause' | 'ended' | 'nexttrack' | 'previoustrack' | 'seekto' | 'repeat' | 'shuffle'; position?: number; repeat?: Repeat; shuffle?: boolean };
+type NativePlaybackStatus = { title: string; state: string; isPlaying: boolean; position: number; duration: number; error: string; repeat?: Repeat; shuffle?: boolean };
+type NativeMediaPlaybackPlugin = {
+  prepare(options: { title: string; position: number; playing: boolean }): Promise<void>;
+  load(options: { uri: string; title: string; position: number; autoPlay: boolean; volume: number }): Promise<void>;
+  playUri(options: { uri: string; title: string; position: number; volume: number }): Promise<void>;
+  unload(options: { title: string; position: number; playing: boolean }): Promise<void>;
+  play(): Promise<void>;
+  pause(): Promise<void>;
+  seekTo(options: { position: number }): Promise<void>;
+  setVolume(options: { volume: number }): Promise<void>;
+  setModes(options: { repeat: Repeat; shuffle: boolean }): Promise<void>;
+  setQueue(options: { items: { id: string; uri: string; title: string }[] }): Promise<void>;
+  stop(): Promise<void>;
+  getStatus(): Promise<NativePlaybackStatus & { uri: string }>;
+  getLocalFileUri(options: { transferId: string; fileName: string }): Promise<{ uri: string }>;
+  beginLocalFile(options: { transferId: string; fileName: string }): Promise<void>;
+  writeLocalFileChunk(options: { transferId: string; data: string }): Promise<void>;
+  finishLocalFile(options: { transferId: string }): Promise<{ uri: string }>;
+  requestNotificationPermission(): Promise<{ granted: boolean }>;
+  addListener(eventName: 'mediaControl', listener: (event: NativeMediaControl) => void): Promise<PluginListenerHandle>;
+  addListener(eventName: 'playbackStatus', listener: (event: NativePlaybackStatus) => void): Promise<PluginListenerHandle>;
+};
+const nativeMediaPlayback = registerPlugin<NativeMediaPlaybackPlugin>('MediaPlayback');
+
+function bytesToBase64(bytes: Uint8Array) {
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length)));
+  }
+  return btoa(binary);
+}
+
+function tracksFor(video: HTMLVideoElement | null) {
+  const tracks = (video as VideoWithAudioTracks | null)?.audioTracks;
+  return tracks && typeof tracks.length === 'number' ? tracks : undefined;
+}
+
+export default function App() {
+  const [queue, setQueue] = useState<Track[]>(() => load('queue', []));
+  const [library, setLibrary] = useState<Track[]>(() => load('library', load('queue', [])));
+  const [playlists, setPlaylists] = useState<Playlist[]>(() => load('playlists', []));
+  const [activePlaylist, setActivePlaylist] = useState(() => load('activePlaylist', ''));
+  const [cur, setCur] = useState<string>(() => load('cur', ''));
+  const [repeat, setRepeat] = useState<Repeat>(() => load('repeat', 'off'));
+  const [shuffle, setShuffle] = useState(() => load('shuffle', false));
+  const [volume, setVolume] = useState(() => load('volume', 1));
+  const [direct, setDirect] = useState(false);
+  const [soundOnly, setSoundOnly] = useState(false);
+  const [videoReadyId, setVideoReadyId] = useState('');
+  const [playing, setPlaying] = useState(false);
+  const [time, setTime] = useState([0, 0]);
+  const [status, setStatus] = useState('');
+  const [diagnostics, setDiagnostics] = useState({ pause: 'нет', shutter: 'команд пока нет' });
+  const [subs, setSubs] = useState('');
+  const [sleep, setSleep] = useState(0);
+  const [coverUrl, setCoverUrl] = useState('');
+  const [coverType, setCoverType] = useState('image/png');
+  const [coverRevision, setCoverRevision] = useState(0);
+  const [audioTrackOptions, setAudioTrackOptions] = useState<{ index: number; label: string }[]>([]);
+  const [selectedAudioTrack, setSelectedAudioTrack] = useState('-1');
+  const a = useRef<HTMLAudioElement>(null), d = useRef<HTMLAudioElement>(null), v = useRef<HTMLVideoElement>(null);
+  const act = useRef<HTMLMediaElement | null>(null), urls = useRef(new Map<string, string>()), token = useRef(0);
+  const positionReady = useRef(false), playIntent = useRef(false);
+  const pauseOrigin = useRef<string | null>(null), backgroundPauseRetry = useRef(false);
+  const backgroundDirectSwitch = useRef(false);
+  const pendingNotificationControl = useRef<'play' | 'pause' | null>(null);
+  const nativeHandoff = useRef(false), nativeHandoffElement = useRef<HTMLMediaElement | null>(null);
+  const nativeHandoffTrack = useRef(''), nativeTransferToken = useRef(0);
+  const nativeLoadPending = useRef(false);
+  const nativeCacheWait = useRef<{ id: string; selection: number; el: HTMLMediaElement } | null>(null);
+  const nativeDesiredPlaying = useRef(false);
+  const nativeModesReady = useRef(false);
+  const systemPauseAt = useRef(0);
+  const nativeFileUris = useRef(new Map<string, string>()), nativeFileTransfers = useRef(new Map<string, Promise<string>>());
+  const notificationPermissionRequested = useRef(false);
+  const linkDlg = useRef<HTMLDialogElement>(null), playlistDlg = useRef<HTMLDialogElement>(null);
+  const [order, setOrder] = useState<string[]>(() => load('order', []));
+  const S = useRef({ order, queue, cur, repeat, shuffle, direct, soundOnly, volume, playlists, activePlaylist, library });
+  S.current = { order, queue, cur, repeat, shuffle, direct, soundOnly, volume, playlists, activePlaylist, library };
+
+  const isAndroidApp = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+  const mediaName = (el: HTMLMediaElement | null) => !el ? 'нет активного элемента'
+    : el === v.current ? 'video' : el === d.current ? 'audioDirect' : 'audioEl';
+  const recordPause = (reason: string, el: HTMLMediaElement | null = act.current) => {
+    const timeLabel = new Date().toLocaleTimeString();
+    setDiagnostics(current => ({
+      ...current,
+      pause: `${reason}${el ? ` (${mediaName(el)})` : ''} · ${timeLabel}`,
+    }));
+  };
+  const recordShutter = (action: 'play' | 'pause', el: HTMLMediaElement | null, result: string) => {
+    const timeLabel = new Date().toLocaleTimeString();
+    setDiagnostics(current => ({
+      ...current,
+      shutter: `${action.toUpperCase()} → ${mediaName(el)}: ${result} · ${timeLabel}`,
+    }));
+  };
+  const requestNotificationPermission = () => {
+    if (!isAndroidApp || notificationPermissionRequested.current) return;
+    notificationPermissionRequested.current = true;
+    nativeMediaPlayback.requestNotificationPermission().then(({ granted }) => {
+      if (!granted) setStatus('Разрешите Sawt показывать уведомления, чтобы плеер был виден в шторке.');
+    }).catch(() => {
+      notificationPermissionRequested.current = false;
+      setStatus('Не удалось запросить разрешение на уведомления.');
+    });
+  };
+
+  const cacheJobs = useRef(new Map<string, Promise<string>>());
+  function cacheNativeFile(trackId: string, fileName: string): Promise<string> {
+    let job = cacheJobs.current.get(trackId);
+    if (!job) {
+      job = copyNativeFile(trackId, fileName).finally(() => cacheJobs.current.delete(trackId));
+      cacheJobs.current.set(trackId, job);
+    }
+    return job;
+  }
+
+  async function copyNativeFile(trackId: string, fileName: string): Promise<string> {
+    const cached = nativeFileUris.current.get(trackId);
+    if (cached) return cached;
+    const pending = nativeFileTransfers.current.get(trackId);
+    if (pending) return pending;
+
+    const transfer = (async () => {
+      // Completed native copies survive app restarts until Android clears the cache.
+      const existing = await nativeMediaPlayback.getLocalFileUri({ transferId: trackId, fileName })
+        .catch(() => ({ uri: '' }));
+      if (existing.uri) {
+        nativeFileUris.current.set(trackId, existing.uri);
+        return existing.uri;
+      }
+      const file = await getFile(trackId);
+      if (!file) throw new Error('Локальный файл не найден в IndexedDB.');
+      const transferId = trackId;
+      await nativeMediaPlayback.beginLocalFile({ transferId, fileName });
+      const chunkSize = 1024 * 1024;
+      for (let offset = 0; offset < file.size; offset += chunkSize) {
+        const bytes = new Uint8Array(await file.slice(offset, offset + chunkSize).arrayBuffer());
+        await nativeMediaPlayback.writeLocalFileChunk({ transferId, data: bytesToBase64(bytes) });
+      }
+      const result = await nativeMediaPlayback.finishLocalFile({ transferId });
+      nativeFileUris.current.set(trackId, result.uri);
+      return result.uri;
+    })();
+    nativeFileTransfers.current.set(trackId, transfer);
+    try {
+      return await transfer;
+    } finally {
+      nativeFileTransfers.current.delete(trackId);
+    }
+  }
+
+  const prepareNativeSession = (isPlaying: boolean, el: HTMLMediaElement | null = act.current) => {
+    if (!isAndroidApp) return;
+    requestNotificationPermission();
+    const t = S.current.queue.find(x => x.id === S.current.cur);
+    void nativeMediaPlayback.prepare({
+      title: t?.name ?? 'Sawt',
+      position: el && Number.isFinite(el.currentTime) ? el.currentTime : 0,
+      playing: isPlaying,
+    }).catch(() => setStatus('Не удалось запустить системную медиасессию.'));
+  };
+
+  const startNativePlayback = async (
+    el: HTMLMediaElement,
+    position = el.currentTime,
+    shouldPlay = true,
+  ) => {
+    const trackId = S.current.cur;
+    const t = S.current.queue.find(x => x.id === trackId);
+    if (!t) return;
+    if (nativeHandoff.current && nativeHandoffTrack.current === trackId) {
+      if (nativeLoadPending.current) return;
+      if (shouldPlay) await nativeMediaPlayback.play();
+      else await nativeMediaPlayback.pause();
+      return;
+    }
+    if (!t.url && !nativeFileUris.current.has(trackId)) {
+      // Keep the WebView playing while the full local file is copied.
+      // Only hand off after the copy is ready and the app is in the background.
+      playIntent.current = shouldPlay;
+      if (shouldPlay && el.paused) void el.play().catch(() => { /* WebView may be suspended */ });
+      const selection = token.current;
+      const waiting = nativeCacheWait.current;
+      if (waiting?.id === trackId && waiting.selection === selection && waiting.el === el) return;
+      const wait = { id: trackId, selection, el };
+      nativeCacheWait.current = wait;
+      try {
+        await cacheNativeFile(trackId, t.name);
+        if (nativeCacheWait.current !== wait || token.current !== selection ||
+            S.current.cur !== trackId || act.current !== el ||
+            !document.hidden || !playIntent.current) return;
+        void startNativePlayback(el, el.currentTime, true);
+      } catch (error) {
+        if (nativeCacheWait.current === wait && token.current === selection) {
+          setStatus(`Не удалось подготовить фоновую копию: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      } finally {
+        if (nativeCacheWait.current === wait) nativeCacheWait.current = null;
+      }
+      return;
+    }
+    const my = ++nativeTransferToken.current;
+    nativeHandoff.current = true;
+    setVideoReadyId('');
+    nativeLoadPending.current = true;
+    nativeDesiredPlaying.current = shouldPlay;
+    nativeHandoffElement.current = el;
+    nativeHandoffTrack.current = trackId;
+    requestNotificationPermission();
+    playIntent.current = shouldPlay;
+    if (shouldPlay && !el.paused) {
+      pauseOrigin.current = 'native handoff';
+      el.pause();
+    }
+    try {
+      const uri = t.url ?? nativeFileUris.current.get(t.id)!;
+      if (my !== nativeTransferToken.current || S.current.cur !== trackId) return;
+      const startAfterLoad = nativeDesiredPlaying.current;
+      await nativeMediaPlayback.load({
+        uri,
+        title: t.name,
+        position,
+        autoPlay: startAfterLoad,
+        volume: S.current.volume,
+      });
+      if (my !== nativeTransferToken.current || S.current.cur !== trackId) return;
+      playIntent.current = startAfterLoad;
+      setPlaying(startAfterLoad);
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = startAfterLoad ? 'playing' : 'paused';
+      recordPause('передача в нативный MediaPlayer', el);
+      nativeLoadPending.current = false;
+    } catch (error) {
+      if (my === nativeTransferToken.current) {
+        nativeHandoff.current = false;
+        nativeLoadPending.current = false;
+        nativeHandoffElement.current = null;
+        setPlaying(false);
+        playIntent.current = false;
+        const message = error instanceof Error ? error.message : String(error);
+        recordPause(`ошибка нативной передачи: ${message}`, el);
+        setStatus(`Не удалось передать файл нативному MediaPlayer: ${message}`);
+        prepareNativeSession(false, el);
+      }
+    }
+  };
+
+  function watchVideoFrame(video: HTMLMediaElement, trackId: string, generation: number) {
+    const ready = () => {
+      if (generation === token.current && act.current === video &&
+          S.current.cur === trackId && !nativeHandoff.current &&
+          video.currentSrc === video.src && video.readyState >= 2) {
+        setVideoReadyId(trackId);
+      }
+    };
+    video.onloadeddata = ready;
+    video.oncanplay = ready;
+  }
+
+  const restoreWebPlayback = (el: HTMLMediaElement, shouldPlay: boolean, position = el.currentTime) => {
+    const track = S.current.queue.find(t => t.id === S.current.cur);
+    if (track?.video && !document.hidden && v.current) {
+      // Rebind even when the previous handoff used the video element.
+      switchMedia(v.current, shouldPlay, position);
+    } else {
+      if (Number.isFinite(position)) el.currentTime = position;
+      if (shouldPlay) start();
+    }
+  };
+
+  const scopeOf = (all: Track[], ids: string[]) => {
+    const picked = ids.flatMap(id => all.filter(t => t.id === id));
+    return picked.length ? picked : all;
+  };
+  const playFrom = (ids: string[], id: string) => {
+    S.current.order = ids;
+    setOrder(ids);
+    save('order', ids);
+    void open(id, true);
+  };
+
+  // копируем очередь для системного плеера, чтобы кнопки работали в фоне
+  useEffect(() => {
+    if (!isAndroidApp) return;
+    let stale = false;
+    void (async () => {
+      const items: { id: string; uri: string; title: string }[] = [];
+      for (const t of scopeOf(queue, order)) {
+        const uri = t.url ?? await cacheNativeFile(t.id, t.name).catch(() => '');
+        if (stale) return;
+        if (uri) items.push({ id: t.id, uri, title: t.name });
+        await nativeMediaPlayback.setQueue({ items }).catch(() => {});
+      }
+      if (!queue.length) await nativeMediaPlayback.setQueue({ items }).catch(() => {});
+    })();
+    return () => { stale = true; };
+  }, [queue, order]);
+
+  const returnFromNative = async () => {
+    if (!nativeHandoff.current || isAndroidApp) return;
+    if (nativeLoadPending.current) {
+      const transfer = ++nativeTransferToken.current;
+      const selection = token.current;
+      nativeLoadPending.current = false;
+      nativeHandoff.current = false;
+      const el = nativeHandoffElement.current;
+      const trackId = nativeHandoffTrack.current;
+      nativeHandoffElement.current = null;
+      nativeHandoffTrack.current = '';
+      // A load may already have been sent to the service.
+      try {
+        await nativeMediaPlayback.unload({
+          title: S.current.queue.find(t => t.id === trackId)?.name ?? 'Sawt',
+          position: el?.currentTime ?? 0,
+          playing: playIntent.current,
+        });
+      } catch {
+        setStatus('Не удалось остановить нативный плеер.');
+        return;
+      }
+      if (transfer !== nativeTransferToken.current || selection !== token.current || trackId !== S.current.cur) return;
+      if (el && el === act.current) restoreWebPlayback(el, playIntent.current);
+      return;
+    }
+    const transfer = ++nativeTransferToken.current;
+    nativeLoadPending.current = false;
+    const el = nativeHandoffElement.current;
+    const trackId = nativeHandoffTrack.current;
+    try {
+      const status = await nativeMediaPlayback.getStatus();
+      if (transfer !== nativeTransferToken.current || trackId !== S.current.cur) return;
+      const shouldPlay = status.isPlaying;
+      await nativeMediaPlayback.unload({
+        title: status.title,
+        position: status.position,
+        playing: shouldPlay,
+      });
+      if (transfer !== nativeTransferToken.current || trackId !== S.current.cur) return;
+      nativeHandoff.current = false;
+      nativeLoadPending.current = false;
+      nativeHandoffElement.current = null;
+      nativeHandoffTrack.current = '';
+      nativeLoadPending.current = false;
+      if (!el || el !== act.current || trackId !== S.current.cur) return;
+      const position = Number.isFinite(status.position) ? status.position : el.currentTime;
+      setTime([position, status.duration || el.duration || 0]);
+      playIntent.current = shouldPlay;
+      setPlaying(shouldPlay);
+      restoreWebPlayback(el, shouldPlay, position);
+    } catch {
+      setStatus('Не удалось синхронизировать позицию нативного плеера.');
+    }
+  };
+
+  const stopNativePlayback = () => {
+    if (!isAndroidApp) return;
+    nativeTransferToken.current++;
+    nativeHandoff.current = false;
+    nativeLoadPending.current = false;
+    nativeHandoffElement.current = null;
+    nativeHandoffTrack.current = '';
+    void nativeMediaPlayback.stop().catch(() => setStatus('Не удалось остановить нативный плеер.'));
+  };
+
+  const start = () => {
+    const el = act.current;
+    if (!el) return;
+    if (isAndroidApp && nativeHandoff.current && nativeHandoffTrack.current === S.current.cur) {
+      if (nativeLoadPending.current) {
+        nativeDesiredPlaying.current = true;
+        playIntent.current = true;
+        setPlaying(true);
+        return;
+      }
+      void nativeMediaPlayback.play().then(() => setPlaying(true)).catch(() => setStatus('Нативный MediaPlayer не смог продолжить воспроизведение.'));
+      return;
+    }
+    if (isAndroidApp && document.hidden) {
+      void startNativePlayback(el, el.currentTime, true);
+      return;
+    }
+    const t = S.current.queue.find(x => x.id === S.current.cur);
+    if (t && 'mediaSession' in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: t.name,
+        artist: 'Sawt',
+        artwork: [{ src: coverUrl || '/icon-512.png', sizes: '512x512', type: coverUrl ? coverType : 'image/png' }],
+      });
+      navigator.mediaSession.playbackState = 'playing';
+    }
+    prepareNativeSession(true, el);
+    el.play().catch(error => {
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = 'paused';
+      prepareNativeSession(false, el);
+      recordPause(`error play(): ${error instanceof Error ? error.message : String(error)}`, el);
+      if (pendingNotificationControl.current === 'play') {
+        recordShutter('play', el, 'play() отклонён');
+        pendingNotificationControl.current = null;
+      }
+      if (act.current === el) setStatus(document.hidden
+        ? 'Браузер заблокировал фоновое воспроизведение. Включите «Только звук» заранее или нажмите ▶.'
+        : 'Браузер заблокировал воспроизведение. Нажмите ▶, чтобы начать.');
+    });
+  };
+
+  function switchMedia(target: HTMLMediaElement, play: boolean, position?: number) {
+    const current = act.current;
+    if (!current || (current === target && position === undefined)) return;
+    const t = S.current.queue.find(x => x.id === S.current.cur);
+    // currentSrc can still refer to the previous resource during a load.
+    const source = t && (t.url ?? urls.current.get(t.id));
+    if (!source || !t) return;
+    const at = position ?? current.currentTime;
+    const my = ++token.current;
+    positionReady.current = false;
+    playIntent.current = play;
+    setVideoReadyId('');
+    act.current = null;
+    [a.current, d.current, v.current].forEach(media => {
+      if (!media) return;
+      media.onloadedmetadata = null;
+      media.onloadeddata = null;
+      media.oncanplay = null;
+      media.pause();
+    });
+    setPlaying(false);
+    act.current = target;
+    if (target === v.current) watchVideoFrame(target, t.id, my);
+    target.volume = S.current.volume;
+    if (target === a.current && t.url) target.crossOrigin = 'anonymous'; else target.removeAttribute('crossorigin');
+    target.onloadedmetadata = () => {
+      if (my !== token.current) return;
+      target.currentTime = target.duration > 0 ? Math.min(at, target.duration) : at;
+      positionReady.current = true;
+      setTime([target.currentTime, target.duration || 0]);
+      if (target === v.current) updateAudioTracks();
+    };
+    target.src = source;
+    target.load();
+    if (play) {
+      target.play().catch(error => {
+        recordPause(`error play(): ${error instanceof Error ? error.message : String(error)}`, target);
+        if (pendingNotificationControl.current === 'play') {
+          recordShutter('play', target, 'play() отклонён');
+          pendingNotificationControl.current = null;
+        }
+        if (act.current === target) setStatus(document.hidden
+          ? 'Браузер заблокировал фоновое воспроизведение. Включите «Только звук» заранее или нажмите ▶.'
+          : 'Браузер заблокировал воспроизведение. Нажмите ▶, чтобы начать.');
+      });
+    }
+  }
+
+  const pauseByUser = (reason: string) => {
+    const el = act.current;
+    if (isAndroidApp && nativeHandoff.current) {
+      playIntent.current = false;
+      setPlaying(false);
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = 'paused';
+      recordPause(reason, el);
+      if (nativeLoadPending.current) {
+        nativeDesiredPlaying.current = false;
+        if (pendingNotificationControl.current === 'pause') {
+          recordShutter('pause', el, 'команда сохранена до загрузки MediaPlayer');
+          pendingNotificationControl.current = null;
+        }
+        return;
+      }
+      void nativeMediaPlayback.pause().catch(() => setStatus('Нативный MediaPlayer не смог поставить воспроизведение на паузу.'));
+      if (pendingNotificationControl.current === 'pause') {
+        recordShutter('pause', el, 'нативный MediaPlayer поставлен на паузу');
+        pendingNotificationControl.current = null;
+      }
+      return;
+    }
+    if (!el) return;
+    playIntent.current = false;
+    if (el.paused) {
+      recordPause(`${reason}: уже на паузе`, el);
+      return;
+    }
+    playIntent.current = false;
+    setPlaying(false);
+    pauseOrigin.current = reason;
+    recordPause(reason, el);
+    el.pause();
+  };
+
+  const playFromControl = (origin: 'шторка' | 'MediaSession') => {
+    const active = act.current;
+    pendingNotificationControl.current = 'play';
+    recordShutter('play', active, `команда ${origin} получена`);
+    if (isAndroidApp && nativeHandoff.current) {
+      playIntent.current = true;
+      setPlaying(true);
+      if (nativeLoadPending.current) {
+        nativeDesiredPlaying.current = true;
+        pendingNotificationControl.current = null;
+        recordShutter('play', active, 'команда сохранена до загрузки MediaPlayer');
+        return;
+      }
+      void nativeMediaPlayback.play().then(() => {
+        if (navigator.mediaSession) navigator.mediaSession.playbackState = 'playing';
+        recordShutter('play', active, 'команда передана нативному MediaPlayer');
+        pendingNotificationControl.current = null;
+      }).catch(() => {
+        setPlaying(false);
+        pendingNotificationControl.current = null;
+        setStatus('Нативный MediaPlayer не смог продолжить воспроизведение.');
+      });
+    } else if (isAndroidApp && active && document.hidden) {
+      void startNativePlayback(active, active.currentTime, true);
+    } else if (active && document.hidden && active === v.current) {
+      switchMedia(d.current!, true);
+    } else if (active) {
+      start();
+    } else {
+      const id = S.current.cur || S.current.queue[0]?.id;
+      if (id) void open(id, true);
+      else {
+        pendingNotificationControl.current = null;
+        recordShutter('play', null, 'нет выбранного трека');
+      }
+    }
+  };
+
+  function updateAudioTracks() {
+    const tracks = tracksFor(v.current);
+    if (!tracks) {
+      setAudioTrackOptions([]);
+      setSelectedAudioTrack('-1');
+      return;
+    }
+    const options = Array.from({ length: tracks.length }, (_, index) => {
+      const track = tracks[index];
+      return { index, label: track.label || track.language || `Дорожка ${index + 1}` };
+    });
+    const enabled = options.find(({ index }) => tracks[index].enabled);
+    setAudioTrackOptions(options);
+    setSelectedAudioTrack(String(enabled?.index ?? (options.length ? 0 : -1)));
+  }
+
+  async function open(id: string, play: boolean, at = 0) {
+    const t = S.current.queue.find(x => x.id === id);
+    if (!t) return;
+    const my = ++token.current;
+    if (nativeHandoff.current) {
+      nativeTransferToken.current++;
+      try {
+        const nativeState = await nativeMediaPlayback.getStatus();
+        if (my !== token.current) return;
+        await nativeMediaPlayback.unload({
+          title: nativeState.title,
+          position: nativeState.position,
+          playing: false,
+        });
+      } catch {
+        setStatus('Не удалось остановить предыдущий нативный трек.');
+      }
+      if (my !== token.current) return;
+      nativeHandoff.current = false;
+      nativeLoadPending.current = false;
+      nativeHandoffElement.current = null;
+      nativeHandoffTrack.current = '';
+    }
+    positionReady.current = false;
+    S.current.cur = id; setCur(id);
+    setVideoReadyId('');
+    if (isAndroidApp && !t.url) {
+      void cacheNativeFile(t.id, t.name).catch(error => {
+        setStatus(`Нативная копия файла не подготовлена: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+    act.current = null;
+    playIntent.current = play;
+    if (isAndroidApp) {
+      [a.current, d.current, v.current].forEach(media => { if (media) { media.onloadedmetadata = null; media.pause(); } });
+      setStatus(t.url ? '' : 'Готовлю звук…');
+      try {
+        const uri = t.url ?? await cacheNativeFile(t.id, t.name);
+        if (my !== token.current) return;
+        requestNotificationPermission();
+        nativeHandoff.current = true;
+        nativeHandoffTrack.current = id;
+        nativeHandoffElement.current = null;
+        nativeLoadPending.current = false;
+        setTime([at, 0]);
+        await nativeMediaPlayback.load({ uri, title: t.name, position: at, autoPlay: play, volume: S.current.volume });
+        if (my !== token.current) return;
+        setPlaying(play);
+        setStatus('');
+      } catch (error) {
+        if (my === token.current) {
+          nativeHandoff.current = false;
+          setPlaying(false);
+          setStatus(`Не удалось открыть трек: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      return;
+    }
+    [a.current, d.current, v.current].forEach(media => {
+      if (!media) return;
+      media.onloadedmetadata = null;
+      media.onloadeddata = null;
+      media.oncanplay = null;
+      media.pause();
+    });
+    if (v.current?.hasAttribute('src')) {
+      v.current.removeAttribute('src');
+      v.current.load();
+    }
+    setPlaying(false);
+    let url = t.url ?? urls.current.get(id);
+    if (!url) {
+      const f = await getFile(id).catch(() => undefined);
+      if (my !== token.current) return;
+      if (!f) return setStatus('Файл не сохранён. Добавьте его заново.');
+      url = URL.createObjectURL(f); urls.current.set(id, url);
+    }
+    const el: HTMLMediaElement = t.video && !document.hidden
+      ? v.current!
+      : document.hidden || S.current.direct
+        ? d.current! : a.current!;
+    act.current = el;
+    if (el === v.current) watchVideoFrame(el, id, my);
+    setStatus('');
+    if (el === a.current && t.url) el.crossOrigin = 'anonymous'; else el.removeAttribute('crossorigin');
+    if (el === v.current) {
+      setAudioTrackOptions([]);
+      setSelectedAudioTrack('-1');
+    }
+    el.src = url;
+    el.volume = S.current.volume;
+    el.onloadedmetadata = () => {
+      if (my !== token.current) return;
+      el.currentTime = at;
+      positionReady.current = true;
+      setTime([el.currentTime, el.duration || 0]);
+      if (el === v.current) updateAudioTracks();
+      if (play) start();
+    };
+    el.load();
+  }
+
+  function step(dir: 1 | -1, ended = false) {
+    const { queue: all, order: ids, cur: c, repeat: r, shuffle: s } = S.current;
+    const q = scopeOf(all, ids);
+    if (!q.length) return;
+    if (ended && r === 'one') {
+      if (isAndroidApp && nativeHandoff.current) {
+        void nativeMediaPlayback.seekTo({ position: 0 }).then(() => nativeMediaPlayback.play())
+          .catch(() => setStatus('Не удалось повторить текущий нативный трек.'));
+      } else if (act.current) {
+        act.current.currentTime = 0;
+        start();
+      }
+      return;
+    }
+    const i = q.findIndex(x => x.id === c);
+    let n = i + dir;
+    if (s && q.length > 1) n = (i + 1 + Math.floor(Math.random() * (q.length - 1))) % q.length;
+    else if (ended && r === 'off' && n >= q.length) return;
+    open(q[(n + q.length) % q.length].id, true);
+  }
+
+  async function add(files: FileList | null) {
+    const additions: Track[] = [];
+    for (const f of Array.from(files ?? [])) {
+      const t: Track = { id: crypto.randomUUID(), name: f.name, video: f.type.startsWith('video') || /\.(mp4|webm|mkv)$/i.test(f.name) };
+      urls.current.set(t.id, URL.createObjectURL(f));
+      try {
+        await putFile(t.id, f);
+        if (isAndroidApp) void cacheNativeFile(t.id, t.name).catch(() => {});
+      } catch {
+        setStatus(`«${f.name}» не поместится в память: пропадёт после перезахода.`);
+      }
+      additions.push(t);
+    }
+    if (!additions.length) return;
+    const ids = additions.map(t => t.id);
+    setLibrary(items => [...items, ...additions]);
+    setQueue(items => [...items, ...additions]);
+    if (S.current.activePlaylist) {
+      setPlaylists(items => items.map(p => p.id === S.current.activePlaylist
+        ? { ...p, trackIds: [...p.trackIds, ...ids] }
+        : p));
+    }
+  }
+
+  const revoke = (id: string) => {
+    const url = urls.current.get(id);
+    if (url) URL.revokeObjectURL(url);
+    urls.current.delete(id);
+  };
+
+  function remove(id: string) {
+    if (id === S.current.cur) {
+      stopNativePlayback();
+      token.current++;
+      positionReady.current = false;
+      const el = act.current;
+      if (el) {
+        el.onloadedmetadata = null;
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      }
+      setCur('');
+      setPlaying(false);
+    }
+    revoke(id);
+    delFile(id).catch(() => setStatus('Не удалось удалить файл из хранилища.'));
+    delCover(id).catch(() => setStatus('Не удалось удалить обложку из хранилища.'));
+    setQueue(items => items.filter(x => x.id !== id));
+    setLibrary(items => items.filter(x => x.id !== id));
+    setPlaylists(items => items.map(p => ({ ...p, trackIds: p.trackIds.filter(trackId => trackId !== id) })));
+  }
+
+  async function clearQueue() {
+    const ids = queue.map(t => t.id);
+    if (cur && ids.includes(cur)) {
+      stopNativePlayback();
+      token.current++;
+      positionReady.current = false;
+      const el = act.current;
+      if (el) {
+        el.onloadedmetadata = null;
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      }
+      setCur('');
+      setPlaying(false);
+    }
+    urls.current.forEach(url => URL.revokeObjectURL(url));
+    urls.current.clear();
+    setQueue([]);
+    if (ids.length) {
+      delFiles(ids).catch(() => setStatus('Не удалось удалить файлы из хранилища.'));
+      setLibrary(items => items.filter(t => !ids.includes(t.id)));
+      setPlaylists(items => items.map(p => ({ ...p, trackIds: p.trackIds.filter(id => !ids.includes(id)) })));
+    }
+  }
+
+  function selectPlaylist(id: string) {
+    S.current.order = [];
+    setOrder([]);
+    save('order', []);
+    setActivePlaylist(id);
+    if (!id) {
+      updateQueue(S.current.library);
+      return;
+    }
+    const playlist = S.current.playlists.find(p => p.id === id);
+    updateQueue(playlist ? playlist.trackIds.map(trackId => S.current.library.find(t => t.id === trackId)).filter((t): t is Track => !!t) : []);
+  }
+
+  function updateQueue(nextQueue: Track[]) {
+    if (S.current.cur && !nextQueue.some(t => t.id === S.current.cur)) {
+      stopNativePlayback();
+      token.current++;
+      positionReady.current = false;
+      const el = act.current;
+      if (el) {
+        el.onloadedmetadata = null;
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      }
+      setCur('');
+      setPlaying(false);
+    }
+    setQueue(nextQueue);
+  }
+
+  function createPlaylist(name: string) {
+    const cleanName = name.trim();
+    if (!cleanName) return;
+    const playlist = { id: crypto.randomUUID(), name: cleanName, trackIds: [] };
+    setPlaylists(items => [...items, playlist]);
+    setActivePlaylist(playlist.id);
+    updateQueue([]);
+  }
+
+  function deletePlaylist(id: string) {
+    setPlaylists(items => items.filter(p => p.id !== id));
+    if (S.current.activePlaylist === id) {
+      setActivePlaylist('');
+      setQueue(S.current.library);
+    }
+  }
+
+  function togglePlaylistTrack(playlistId: string, trackId: string, included: boolean) {
+    setPlaylists(items => items.map(p => {
+      if (p.id !== playlistId) return p;
+      const trackIds = included
+        ? [...p.trackIds, trackId]
+        : p.trackIds.filter(id => id !== trackId);
+      return { ...p, trackIds };
+    }));
+    if (playlistId === S.current.activePlaylist) {
+      const current = S.current.playlists.find(p => p.id === playlistId);
+      const trackIds = (current?.trackIds ?? []).filter(id => id !== trackId);
+      if (included) trackIds.push(trackId);
+      updateQueue(trackIds.map(id => S.current.library.find(t => t.id === id)).filter((t): t is Track => !!t));
+    }
+  }
+
+  async function setTrackCover(id: string, file?: File) {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setStatus('Выберите файл изображения для обложки.');
+      return;
+    }
+    try {
+      await putCover(id, file);
+      if (id === S.current.cur) setCoverRevision(value => value + 1);
+      setStatus('');
+    } catch {
+      setStatus('Не удалось сохранить обложку.');
+    }
+  }
+
+  function selectAudioTrack(index: number) {
+    const tracks = tracksFor(v.current);
+    if (!tracks || index < 0 || index >= tracks.length) return;
+    for (let i = 0; i < tracks.length; i++) tracks[i].enabled = i === index;
+    setSelectedAudioTrack(String(index));
+  }
+
+  async function toggleFullscreen() {
+    const video = v.current;
+    if (!video) return;
+    try {
+      if (document.fullscreenElement) {
+        if (document.exitFullscreen) await document.exitFullscreen();
+      } else if (video.requestFullscreen) {
+        await video.requestFullscreen();
+      } else {
+        setStatus('Полный экран недоступен в этом браузере.');
+      }
+    } catch {
+      setStatus('Не удалось переключить полноэкранный режим.');
+    }
+  }
+
+  useEffect(() => {
+    const els = [a.current!, d.current!, v.current!];
+    const unsubscribeAudioContext = () => {};
+    const on = (e: Event) => {
+      const el = e.target as HTMLMediaElement;
+      if (el !== act.current) return;
+      if (e.type === 'ended') {
+        recordPause('ended', el);
+        step(1, true);
+      }
+      else if (e.type === 'error') {
+        recordPause('error media element', el);
+        if (el === a.current && el.crossOrigin) { setDirect(true); S.current.direct = true; open(S.current.cur, true); }
+        else setStatus('Этот файл или поток не воспроизводится на устройстве.');
+      } else if (e.type === 'timeupdate') {
+        setTime([el.currentTime, el.duration || 0]);
+        if (positionReady.current) save('time', el.currentTime);
+        if (el.duration > 0 && isFinite(el.duration)) try { navigator.mediaSession?.setPositionState({ duration: el.duration, position: Math.min(el.currentTime, el.duration), playbackRate: el.playbackRate }); } catch { /* не поддерживается */ }
+      } else if (e.type === 'play') {
+        playIntent.current = true;
+        setPlaying(true);
+        if (navigator.mediaSession) navigator.mediaSession.playbackState = 'playing';
+        if (!nativeHandoff.current) prepareNativeSession(true, el);
+        if (pendingNotificationControl.current === 'play') {
+          recordShutter('play', el, 'play event получен');
+          pendingNotificationControl.current = null;
+        }
+      } else {
+        if (pauseOrigin.current) {
+          const reason = pauseOrigin.current;
+          recordPause(pauseOrigin.current, el);
+          if (pendingNotificationControl.current === 'pause') {
+            recordShutter('pause', el, 'pause event получен');
+            pendingNotificationControl.current = null;
+          }
+          pauseOrigin.current = null;
+          if (reason === 'native handoff') return;
+        } else if (isAndroidApp && document.hidden && playIntent.current) {
+          recordPause('pause от WebView в фоне: передача в нативный MediaPlayer', el);
+          void startNativePlayback(el, el.currentTime, true);
+          return;
+        } else if (document.hidden && playIntent.current) {
+          recordPause('visibilitychange: pause от WebView подавлена', el);
+          setPlaying(true);
+          if (navigator.mediaSession) navigator.mediaSession.playbackState = 'playing';
+          if (!backgroundPauseRetry.current) {
+            backgroundPauseRetry.current = true;
+            el.play().catch(error => {
+              recordPause(`error background resume: ${error instanceof Error ? error.message : String(error)}`, el);
+            });
+          }
+          return;
+        } else {
+          if (playIntent.current && !el.ended) systemPauseAt.current = Date.now();
+          recordPause('pause от WebView', el);
+          if (pendingNotificationControl.current === 'pause') {
+            recordShutter('pause', el, 'pause event получен');
+            pendingNotificationControl.current = null;
+          }
+        }
+        playIntent.current = !el.paused;
+        setPlaying(!el.paused);
+        if (navigator.mediaSession) navigator.mediaSession.playbackState = el.paused ? 'paused' : 'playing';
+        if (!nativeHandoff.current) prepareNativeSession(!el.paused, el);
+      }
+    };
+    const types = ['ended', 'error', 'timeupdate', 'play', 'pause'];
+    els.forEach(el => types.forEach(t => el.addEventListener(t, on)));
+    const wake = () => {
+      const active = act.current;
+      if (document.visibilityState === 'hidden') {
+        backgroundPauseRetry.current = false;
+        if (isAndroidApp) {
+          const justPaused = Date.now() - systemPauseAt.current < 1500;
+          if (active && !nativeHandoff.current && (!active.paused || playIntent.current || justPaused)) {
+            recordPause(`visibilitychange: ${mediaName(active)} -> native MediaPlayer`, active);
+            void startNativePlayback(active, active.currentTime, !active.paused || playIntent.current || justPaused);
+          }
+          return;
+        }
+        if (active && (active === v.current || active === a.current) && !active.paused) {
+          backgroundDirectSwitch.current = true;
+          recordPause(`visibilitychange: ${mediaName(active)} -> direct audio`, active);
+          switchMedia(d.current!, true);
+        }
+        
+        return;
+      }
+      backgroundPauseRetry.current = false;
+      if (isAndroidApp && nativeHandoff.current) {
+        void returnFromNative();
+        return;
+      }
+      const t = S.current.queue.find(x => x.id === S.current.cur);
+      if (backgroundDirectSwitch.current && active && active === d.current) {
+        backgroundDirectSwitch.current = false;
+        const target = t?.video
+          ? v.current!
+          : S.current.direct ? d.current! : a.current!;
+        if (active !== target) switchMedia(target, playIntent.current || !active.paused);
+      } else if (active && active !== v.current && t?.video) {
+        switchMedia(v.current!, playIntent.current || !active.paused);
+      }
+      if (isAndroidApp && act.current?.paused && playIntent.current) start();
+      
+    };
+    const bye = (e: PageTransitionEvent) => { if (!e.persisted) urls.current.forEach(url => URL.revokeObjectURL(url)); };
+    document.addEventListener('visibilitychange', wake); window.addEventListener('pagehide', bye);
+    const actions: [MediaSessionAction, MediaSessionActionHandler][] = [['play', () => playFromControl('MediaSession')], ['pause', () => pauseByUser('MediaSession')], ['nexttrack', () => step(1)], ['previoustrack', () => step(-1)], ['seekto', x => {
+      if (x.seekTime == null) return;
+      if (isAndroidApp && nativeHandoff.current) void nativeMediaPlayback.seekTo({ position: x.seekTime }).catch(() => setStatus('Не удалось перемотать нативный трек.'));
+      else if (act.current) act.current.currentTime = x.seekTime;
+    }]];
+    actions.forEach(([k, f]) => { try { navigator.mediaSession?.setActionHandler(k, f); } catch { /* пропускаем */ } });
+    if (S.current.cur) open(S.current.cur, false, load('time', 0));
+    return () => {
+      els.forEach(el => types.forEach(t => el.removeEventListener(t, on)));
+      document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('pagehide', bye);
+      unsubscribeAudioContext();
+      actions.forEach(([action]) => { try { navigator.mediaSession?.setActionHandler(action, null); } catch { /* пропускаем */ } });
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isAndroidApp) return;
+    let disposed = false;
+    let listener: PluginListenerHandle | undefined;
+    nativeMediaPlayback.addListener('mediaControl', ({ action, position, repeat: nativeRepeat, shuffle: nativeShuffle, trackId }) => {
+      if (String(action) === 'trackchange' && trackId) {
+        token.current++;
+        S.current.cur = trackId;
+        nativeHandoffTrack.current = trackId;
+        setCur(trackId);
+        setStatus('');
+        return;
+      }
+      const active = act.current;
+      if (action === 'repeat') {
+        if (nativeRepeat === 'off' || nativeRepeat === 'all' || nativeRepeat === 'one') setRepeat(nativeRepeat);
+        return;
+      }
+      if (action === 'shuffle') {
+        if (typeof nativeShuffle === 'boolean') setShuffle(nativeShuffle);
+        return;
+      }
+      if (action === 'ended') {
+        recordPause('native MediaPlayer: ended', active);
+        setPlaying(false);
+        playIntent.current = false;
+        step(1, true);
+        return;
+      }
+      if (action === 'nexttrack') {
+        step(1);
+        return;
+      }
+      if (action === 'previoustrack') {
+        step(-1);
+        return;
+      }
+      if (action === 'seekto') {
+        if (active && position != null) active.currentTime = position;
+        return;
+      }
+      pendingNotificationControl.current = action;
+      recordShutter(action, active, `команда получена; ${action === 'play' ? 'play()' : 'pause()'} на ${mediaName(active)}`);
+      if (action === 'play') {
+        playFromControl('шторка');
+      } else if (active) {
+        pauseByUser('шторка');
+      } else {
+        pendingNotificationControl.current = null;
+        recordPause('шторка: нет активного элемента', null);
+      }
+    }).then(handle => {
+      if (disposed) void handle.remove();
+      else listener = handle;
+    }).catch(() => setStatus('Не удалось подключить управление плеером из шторки.'));
+    let statusListener: PluginListenerHandle | undefined;
+    nativeMediaPlayback.addListener('playbackStatus', event => {
+      if (!nativeHandoff.current) return;
+      if (nativeLoadPending.current) {
+        setTime([event.position, event.duration]);
+        return;
+      }
+      setPlaying(event.isPlaying);
+      playIntent.current = event.isPlaying;
+      if (navigator.mediaSession) navigator.mediaSession.playbackState = event.isPlaying ? 'playing' : 'paused';
+      setTime([event.position, event.duration]);
+      save('time', event.position);
+      if (event.duration > 0) {
+        try {
+          navigator.mediaSession?.setPositionState({
+            duration: event.duration,
+            position: Math.min(event.position, event.duration),
+            playbackRate: 1,
+          });
+        } catch { /* not supported */ }
+      }
+      if (event.error) setStatus(`Нативный MediaPlayer: ${event.error}`);
+    }).then(handle => {
+      if (disposed) void handle.remove();
+      else statusListener = handle;
+    }).catch(() => setStatus('Не удалось получить состояние нативного MediaPlayer.'));
+    return () => {
+      disposed = true;
+      void listener?.remove();
+      void statusListener?.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    save('queue', queue); save('library', library); save('playlists', playlists); save('activePlaylist', activePlaylist);
+    save('cur', cur); save('repeat', repeat); save('shuffle', shuffle); save('volume', volume); save('direct', direct);
+  }, [queue, library, playlists, activePlaylist, cur, repeat, shuffle, volume, direct]);
+  useEffect(() => {
+    if (!isAndroidApp) return;
+    let disposed = false;
+    void nativeMediaPlayback.getStatus().then(({ repeat: savedRepeat, shuffle: savedShuffle }) => {
+      if (disposed) return;
+      if (savedRepeat === 'off' || savedRepeat === 'all' || savedRepeat === 'one') setRepeat(savedRepeat);
+      if (typeof savedShuffle === 'boolean') setShuffle(savedShuffle);
+    }).catch(() => {
+      if (!disposed) setStatus('Не удалось загрузить настройки управления из шторки.');
+    }).finally(() => {
+      if (!disposed) nativeModesReady.current = true;
+    });
+    return () => { disposed = true; };
+  }, []);
+  useEffect(() => {
+    if (!isAndroidApp || !nativeModesReady.current) return;
+    void nativeMediaPlayback.setModes({ repeat, shuffle }).catch(() => {
+      setStatus('Не удалось обновить настройки управления в шторке.');
+    });
+  }, [repeat, shuffle]);
+  useEffect(() => {
+    if (act.current) act.current.volume = volume;
+    if (nativeHandoff.current) {
+      void nativeMediaPlayback.setVolume({ volume }).catch(() => setStatus('Не удалось изменить громкость нативного плеера.'));
+    }
+  }, [volume]);
+  useEffect(() => {
+    let cancelled = false;
+    let url = '';
+    setCoverUrl('');
+    setCoverType('image/png');
+    if (cur) getCover(cur).then(blob => {
+      if (!cancelled && blob) {
+        url = URL.createObjectURL(blob);
+        setCoverUrl(url);
+        setCoverType(blob.type || 'image/png');
+      }
+    }).catch(() => { if (!cancelled) setStatus('Не удалось загрузить обложку.'); });
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [cur, coverRevision]);
+  useEffect(() => {
+    const t = queue.find(x => x.id === cur);
+    if (t && 'mediaSession' in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: t.name,
+        artist: 'Sawt',
+        artwork: [{ src: coverUrl || '/icon-512.png', sizes: '512x512', type: coverUrl ? coverType : 'image/png' }],
+      });
+    }
+  }, [cur, queue, coverUrl, coverType]);
+  useEffect(() => () => { if (subs) URL.revokeObjectURL(subs); }, [subs]);
+  useEffect(() => {
+    if (!sleep) return;
+    const end = Date.now() + sleep * 60000;
+    const id = setInterval(() => {
+      const left = (end - Date.now()) / 1000, el = act.current;
+      if (el && left < 5) el.volume = S.current.volume * Math.max(0, left / 5);
+      if (left <= 0) {
+        if (nativeHandoff.current) pauseByUser('таймер сна');
+        if (el) {
+          if (!el.paused) {
+            pauseOrigin.current = 'таймер сна';
+            el.pause();
+          }
+          el.volume = S.current.volume;
+        }
+        setSleep(0);
+      }
+    }, 200);
+    return () => { clearInterval(id); if (act.current) act.current.volume = S.current.volume; };
+  }, [sleep]);
+
+  const reload = () => { const el = act.current; if (el && S.current.cur) open(S.current.cur, !el.paused, el.currentTime); };
+  const track = queue.find(x => x.id === cur);
+  const selectedPlaylist = playlists.find(p => p.id === activePlaylist);
+  const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+  async function addSubs(f?: File) {
+    if (!f) return;
+    let text = await f.text();
+    if (/\.srt$/i.test(f.name)) text = 'WEBVTT\n\n' + text.replace(/\r/g, '').replace(/(\d\d:\d\d:\d\d),(\d{3})/g, '$1.$2');
+    setSubs(URL.createObjectURL(new Blob([text], { type: 'text/vtt' })));
+  }
+
+  const [query, setQuery] = useState('');
+  const [view, setView] = useState<'all' | 'fav' | 'recent'>('all');
+  const [tab, setTab] = useState<'audio' | 'video'>('audio');
+  const [favs, setFavs] = useState<string[]>(() => load('favs', []));
+  const [recent, setRecent] = useState<string[]>(() => load('recent', []));
+  const [full, setFull] = useState(false);
+  useEffect(() => { save('favs', favs); }, [favs]);
+  useEffect(() => { if (cur) setRecent(r => { const n = [cur, ...r.filter(x => x !== cur)].slice(0, 30); save('recent', n); return n; }); }, [cur]);
+  const base = view === 'recent' ? recent.flatMap(id => queue.filter(t => t.id === id)) : view === 'fav' ? queue.filter(t => favs.includes(t.id)) : queue;
+  const list = base.filter(t => t.video === (tab === 'video') && t.name.toLowerCase().includes(query.trim().toLowerCase()));
+  const toggle = () => playing ? pauseByUser('кнопка UI') : nativeHandoff.current ? playFromControl('MediaSession') : act.current ? start() : queue.length ? void open(cur || queue[0].id, true) : undefined;
+  const section = view === 'all' ? [] : base.map(t => t.id);
+  const colors = ['#9a7440', '#b0446c', '#6b7048', '#4f9a68', '#4a5aa8'];
+
+  return <main className="mx-auto max-w-xl space-y-3 p-4 pb-28">
+    <audio ref={a} /><audio ref={d} />
+    <video ref={v} playsInline className="hidden" />
+    <input type="search" aria-label="Поиск" placeholder="Поиск треков" value={query} onChange={e => setQuery(e.target.value)} className="w-full rounded-full bg-neutral-100 px-5 py-3" />
+    <div className="grid grid-cols-3 gap-3 text-white">
+      <button className="!h-20 !bg-rose-800" aria-pressed={view === 'fav'} onClick={() => setView(view === 'fav' ? 'all' : 'fav')}>♥<br />Избранные</button>
+      <button className="!h-20 !bg-cyan-800" onClick={() => playlistDlg.current?.showModal()}>☰<br />Плейлисты</button>
+      <button className="!h-20 !bg-indigo-800" aria-pressed={view === 'recent'} onClick={() => setView(view === 'recent' ? 'all' : 'recent')}>◷<br />Недавние</button>
+    </div>
+    <div className="flex gap-2">
+      <button className={tab === 'audio' ? 'on' : ''} onClick={() => setTab('audio')}>Треки</button>
+      <button className={tab === 'video' ? 'on' : ''} onClick={() => setTab('video')}>Видео</button>
+      <label className="btn ml-auto flex items-center">＋ Файлы<input hidden multiple type="file" accept="audio/*,video/*,.flac,.m4a,.mkv" onChange={e => { void add(e.target.files); e.target.value = ''; }} /></label>
+      <button onClick={() => linkDlg.current?.showModal()}>Ссылка</button>
+    </div>
+    {(view !== 'all' || activePlaylist) && <p className="text-sm text-neutral-500">{view === 'fav' ? 'Избранные' : view === 'recent' ? 'Недавние' : selectedPlaylist?.name}</p>}
+    <button disabled={!list.length} onClick={() => { setShuffle(true); S.current.shuffle = true; playFrom(section, list[Math.floor(Math.random() * list.length)].id); }}>▶ В случайном порядке</button>
+    {status && !full && <p role="status" className="text-amber-700">{status}</p>}
+    <ul>{list.map(t => <li key={t.id} onClick={() => playFrom(section, t.id)} className="flex cursor-pointer items-center gap-3 py-2">
+      <span aria-hidden="true" className="grid h-12 w-12 shrink-0 place-items-center rounded-lg text-xl font-bold text-white/80" style={{ background: colors[t.name.charCodeAt(0) % 5] }}>{t.name[0]?.toUpperCase()}</span>
+      <span className={`min-w-0 flex-1 truncate ${t.id === cur ? 'font-bold text-indigo-700' : ''}`}>{t.name}</span>
+      <button className="!bg-transparent" aria-label="В избранное" aria-pressed={favs.includes(t.id)} onClick={e => { e.stopPropagation(); setFavs(f => f.includes(t.id) ? f.filter(x => x !== t.id) : [...f, t.id]); }}>{favs.includes(t.id) ? '♥' : '♡'}</button>
+      <button className="!bg-transparent" aria-label={`Удалить ${t.name}`} onClick={e => { e.stopPropagation(); remove(t.id); }}>✕</button>
+    </li>)}</ul>
+    {!list.length && <p className="text-neutral-500">Здесь пока пусто.</p>}
+    {track && <div className="fixed inset-x-0 bottom-0 mx-auto max-w-xl space-y-2 rounded-t-2xl bg-violet-100 p-3" style={{ paddingBottom: 'calc(12px + env(safe-area-inset-bottom, 0px))' }}>
+      <div className="flex items-center gap-2">
+        <button className="min-w-0 flex-1 truncate !bg-transparent text-left" aria-expanded={full} onClick={() => setFull(!full)}>{coverUrl && <img src={coverUrl} alt="" className="mr-2 inline h-9 w-9 rounded-full object-cover" />}{track.name}</button>
+        {!full && <><button aria-label="Играть или пауза" onClick={toggle}>{playing ? '⏸' : '▶'}</button><button aria-label="Дальше" onClick={() => step(1)}>⏭</button></>}
+      </div>
+      {full && <>
+    {status && <p role="status" className="text-amber-300">{status}</p>}
+    <input type="range" aria-label="Позиция" className="w-full" max={time[1] || 0} value={time[0]} onChange={e => {
+      const position = +e.target.value;
+      if (isAndroidApp && nativeHandoff.current) {
+        void nativeMediaPlayback.seekTo({ position }).catch(() => setStatus('Не удалось перемотать нативный трек.'));
+      } else if (act.current) act.current.currentTime = position;
+    }} />
+    <p className="text-sm">{clock(time[0])} / {isFinite(time[1]) ? clock(time[1]) : 'эфир'}</p>
+    <div className="flex flex-wrap gap-2">
+      <button aria-label="Назад" onClick={() => step(-1)}>⏮</button>
+      <button className="on" aria-label="Играть или пауза" onClick={toggle}>{playing ? '⏸' : '▶'}</button>
+      <button aria-label="Дальше" onClick={() => step(1)}>⏭</button>
+      <button className={shuffle ? 'on' : ''} aria-label="Вперемешку" aria-pressed={shuffle} onClick={() => setShuffle(!shuffle)}>
+        <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="m18 14 4 4-4 4" /><path d="M2 18h2.5a6 6 0 0 0 4.2-1.7L17.3 7.7A6 6 0 0 1 21.5 6H22" />
+          <path d="m18 2 4 4-4 4" /><path d="M2 6h2.5a6 6 0 0 1 4.2 1.7l1.5 1.5m4 4 1.1 1.1a6 6 0 0 0 4.2 1.7H22" />
+        </svg>
+      </button>
+      <button className={repeat !== 'off' ? 'on' : ''} aria-label={repeat === 'one' ? 'Повтор одного трека' : repeat === 'all' ? 'Повтор плейлиста' : 'Повтор выключен'} aria-pressed={repeat !== 'off'} onClick={() => setRepeat(repeat === 'off' ? 'all' : repeat === 'all' ? 'one' : 'off')}>
+        <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="m17 2 4 4-4 4" /><path d="M3 11V9a3 3 0 0 1 3-3h15" />
+          <path d="m7 22-4-4 4-4" /><path d="M21 13v2a3 3 0 0 1-3 3H3" />
+          {repeat === 'one' && <text x="10" y="15" fill="currentColor" stroke="none" fontSize="8" fontWeight="bold">1</text>}
+        </svg>
+      </button>
+      <select value={sleep} onChange={e => setSleep(+e.target.value)}>{[0, 10, 20, 30, 60].map(m => <option key={m} value={m}>{m ? `Сон: ${m} мин` : 'Таймер сна'}</option>)}</select>
+    </div>
+    <label className="block">Громкость<input type="range" className="w-full" max={1} step={0.01} value={volume} onChange={e => setVolume(+e.target.value)} /></label>
+      </>}
+    </div>}
+    <dialog ref={linkDlg}><form method="dialog" className="space-y-2" onSubmit={e => {
+      e.preventDefault();
+      const form = e.currentTarget;
+      const url = new FormData(form).get('url');
+      if (typeof url !== 'string') return;
+      const item: Track = { id: crypto.randomUUID(), name: url, url, video: /\.(mp4|webm|mkv)(\?|$)/i.test(url) };
+      setLibrary(items => [...items, item]);
+      setQueue(items => [...items, item]);
+      if (S.current.activePlaylist) setPlaylists(items => items.map(p => p.id === S.current.activePlaylist ? { ...p, trackIds: [...p.trackIds, item.id] } : p));
+      form.reset();
+      linkDlg.current?.close();
+    }}>
+      <label>Адрес потока<input name="url" type="url" required /></label>
+      <div className="flex gap-2"><button className="on">Добавить</button><button type="button" onClick={() => linkDlg.current?.close()}>Отмена</button></div>
+    </form></dialog>
+    <dialog ref={playlistDlg} className="max-h-[85vh] max-w-lg overflow-auto">
+      <div className="space-y-3">
+        <h2 className="text-lg font-semibold">Плейлисты</h2>
+        <form className="flex gap-2" onSubmit={e => {
+          e.preventDefault();
+          const form = e.currentTarget;
+          const name = new FormData(form).get('playlistName');
+          if (typeof name === 'string') createPlaylist(name);
+          form.reset();
+        }}>
+          <label className="flex-1">Новый плейлист<input name="playlistName" type="text" maxLength={80} required /></label>
+          <button className="on self-end">Создать</button>
+        </form>
+        <label className="block">Редактировать
+          <select value={activePlaylist} onChange={e => selectPlaylist(e.target.value)}>
+            <option value="">Выберите плейлист</option>
+            {playlists.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </label>
+        {selectedPlaylist && <button onClick={() => deletePlaylist(selectedPlaylist.id)}>Удалить плейлист «{selectedPlaylist.name}»</button>}
+        {library.length > 0 ? <ul className="max-h-64 space-y-2 overflow-auto">
+          {library.map(t => <li key={t.id} className="flex flex-wrap items-center gap-2 border-b border-white/10 py-2">
+            {selectedPlaylist
+              ? <label className="flex min-w-0 flex-1 items-center gap-2">
+                <input type="checkbox" checked={selectedPlaylist.trackIds.includes(t.id)} onChange={e => togglePlaylistTrack(selectedPlaylist.id, t.id, e.target.checked)} />
+                <span className="truncate">{t.name}</span>
+              </label>
+              : <span className="min-w-0 flex-1 truncate">{t.name}</span>}
+            <label className="btn">Обложка<input hidden type="file" accept="image/*" onChange={e => { void setTrackCover(t.id, e.target.files?.[0]); e.target.value = ''; }} /></label>
+          </li>)}
+        </ul> : <p>Добавьте файл, чтобы настроить плейлисты и обложки.</p>}
+        {!selectedPlaylist && library.length > 0 && <p>Выберите плейлист, чтобы добавлять и удалять в нём треки.</p>}
+        <button onClick={() => playlistDlg.current?.close()}>Готово</button>
+      </div>
+    </dialog>
+  </main>;
+}
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\src\index.css =====
+@import "tailwindcss";
+body{background:#fff;color:#161616;font-family:system-ui,sans-serif;padding-top:env(safe-area-inset-top)}
+button,select,.btn{min-height:44px;padding:0 12px;border-radius:14px;background:#f0f0f2;cursor:pointer}
+.on{background:#111;color:#fff}
+input[type=range]{accent-color:#4a3fa0}
+input[type=text],input[type=url],dialog select{border:1px solid #ccc;border-radius:8px;padding:8px;width:100%}
+dialog{margin:auto;background:#fff;color:inherit;border-radius:16px;padding:16px;width:min(92vw,340px)}
+dialog::backdrop{background:#0008}
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\src\main.tsx =====
+import { createRoot } from 'react-dom/client';
+import App from './App';
+import './index.css';
+createRoot(document.getElementById('root')!).render(<App />);
+try {
+  if ('serviceWorker' in navigator) {
+    void navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+} catch {
+  // Service workers are unavailable in some WebViews.
+}
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\src\storage.ts =====
+export type Track = { id: string; name: string; video: boolean; url?: string };
+export function load<T>(k: string, d: T): T {
+  try { const v = localStorage.getItem('sawt:' + k); return v ? JSON.parse(v) : d; } catch { return d; }
+}
+export function save(k: string, v: unknown) { try { localStorage.setItem('sawt:' + k, JSON.stringify(v)); } catch { /* память недоступна */ } }
+let db: Promise<IDBDatabase> | undefined;
+function open() {
+  return db ??= new Promise((ok, no) => {
+    const r = indexedDB.open('sawt', 2);
+    r.onupgradeneeded = () => {
+      if (!r.result.objectStoreNames.contains('files')) r.result.createObjectStore('files');
+      if (!r.result.objectStoreNames.contains('covers')) r.result.createObjectStore('covers');
+    };
+    r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+  });
+}
+async function run<T>(mode: IDBTransactionMode, f: (s: IDBObjectStore) => IDBRequest<T>, store = 'files') {
+  const tx = (await open()).transaction(store, mode), r = f(tx.objectStore(store));
+  return new Promise<T>((ok, no) => { tx.oncomplete = () => ok(r.result); tx.onabort = () => no(tx.error); });
+}
+export const getFile = (id: string) => run<Blob | undefined>('readonly', s => s.get(id));
+export const delFile = (id: string) => run('readwrite', s => s.delete(id));
+export const getCover = (id: string) => run<Blob | undefined>('readonly', s => s.get(id), 'covers');
+export const putCover = (id: string, cover: Blob) => run('readwrite', s => s.put(cover, id), 'covers');
+export const delCover = (id: string) => run('readwrite', s => s.delete(id), 'covers');
+export async function delFiles(ids: string[]) {
+  const database = await open();
+  const tx = database.transaction(['files', 'covers'], 'readwrite');
+  ids.forEach(id => {
+    tx.objectStore('files').delete(id);
+    tx.objectStore('covers').delete(id);
+  });
+  return new Promise<void>((ok, no) => {
+    tx.oncomplete = () => ok();
+    tx.onabort = () => no(tx.error);
+    tx.onerror = () => no(tx.error);
+  });
+}
+export async function putFile(id: string, f: Blob) {
+  const e = await navigator.storage?.estimate?.();
+  if (e?.quota && f.size > (e.quota - (e.usage ?? 0)) * 0.8) throw new Error('quota');
+  await run('readwrite', s => s.put(f, id));
+}
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\AndroidManifest.xml =====
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme">
+
+        <activity
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
+            android:name=".MainActivity"
+            android:label="@string/title_activity_main"
+            android:theme="@style/AppTheme.NoActionBarLaunch"
+            android:launchMode="singleTask"
+            android:exported="true">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+        </activity>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths"></meta-data>
+        </provider>
+
+        <service
+            android:name=".MediaPlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+    </application>
+
+    <!-- Permissions -->
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+</manifest>
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\java\com\sawt\player\MainActivity.java =====
+package com.sawt.player;
+
+import android.os.Bundle;
+import androidx.activity.EdgeToEdge;
+import com.getcapacitor.BridgeActivity;
+import android.webkit.WebView;
+
+public class MainActivity extends BridgeActivity {
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(MediaPlaybackPlugin.class);
+        super.onCreate(savedInstanceState);
+        EdgeToEdge.enable(this);
+        WebView webView = getBridge() == null ? null : getBridge().getWebView();
+        if (webView != null) {
+            webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
+        }
+    }
+}
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\java\com\sawt\player\MediaPlaybackPlugin.java =====
+package com.sawt.player;
+
+import android.Manifest;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+import android.util.Base64;
+
+import androidx.core.content.ContextCompat;
+import androidx.annotation.Nullable;
+
+import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
+
+@CapacitorPlugin(
+    name = "MediaPlayback",
+    permissions = {
+        @Permission(alias = "notifications", strings = { Manifest.permission.POST_NOTIFICATIONS })
+    }
+)
+public class MediaPlaybackPlugin extends Plugin {
+    private BroadcastReceiver statusReceiver;
+    private final Map<String, File> transferFiles = new HashMap<>();
+    private final Map<String, FileOutputStream> transferStreams = new HashMap<>();
+
+    @Override
+    public void load() {
+        super.load();
+        statusReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (MediaPlaybackService.ACTION_CONTROL.equals(intent.getAction())) {
+                    JSObject event = new JSObject();
+                    event.put("action", intent.getStringExtra(MediaPlaybackService.EXTRA_CONTROL));
+                    if (intent.hasExtra(MediaPlaybackService.EXTRA_POSITION)) {
+                        event.put("position", intent.getDoubleExtra(MediaPlaybackService.EXTRA_POSITION, 0));
+                    }
+                    if (intent.hasExtra(MediaPlaybackService.EXTRA_REPEAT)) {
+                        event.put("repeat", intent.getStringExtra(MediaPlaybackService.EXTRA_REPEAT));
+                    }
+                    if (intent.hasExtra(MediaPlaybackService.EXTRA_SHUFFLE)) {
+                        event.put("shuffle", intent.getBooleanExtra(MediaPlaybackService.EXTRA_SHUFFLE, false));
+                    }
+                    if (intent.hasExtra("trackId")) event.put("trackId", intent.getStringExtra("trackId"));
+                    notifyListeners("mediaControl", event, true);
+                } else if (MediaPlaybackService.ACTION_STATUS.equals(intent.getAction())) {
+                    JSObject event = new JSObject();
+                    event.put("title", intent.getStringExtra("title"));
+                    event.put("state", intent.getStringExtra("state"));
+                    event.put("isPlaying", intent.getBooleanExtra("isPlaying", false));
+                    event.put("position", intent.getLongExtra("position", 0) / 1000.0);
+                    event.put("duration", intent.getLongExtra("duration", 0) / 1000.0);
+                    event.put("error", intent.getStringExtra("error"));
+                    notifyListeners("playbackStatus", event, false);
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(MediaPlaybackService.ACTION_CONTROL);
+        filter.addAction(MediaPlaybackService.ACTION_STATUS);
+        ContextCompat.registerReceiver(getContext(), statusReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+    }
+
+    @PluginMethod
+    public void setQueue(PluginCall call) {
+        java.util.List<String[]> list = new java.util.ArrayList<>();
+        try {
+            org.json.JSONArray items = call.getArray("items");
+            for (int i = 0; items != null && i < items.length(); i++) {
+                org.json.JSONObject o = items.getJSONObject(i);
+                list.add(new String[] { o.getString("id"), o.getString("uri"), o.getString("title") });
+            }
+        } catch (org.json.JSONException e) {
+            call.reject("Некорректная очередь");
+            return;
+        }
+        MediaPlaybackService.queue = list;
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void prepare(PluginCall call) {
+        Intent intent = MediaPlaybackService.startIntent(getContext(), MediaPlaybackService.ACTION_PREPARE);
+        intent.putExtra(MediaPlaybackService.EXTRA_TITLE, call.getString("title", "Sawt"));
+        intent.putExtra(MediaPlaybackService.EXTRA_POSITION, secondsToMillis(call.getDouble("position", 0.0)));
+        intent.putExtra(MediaPlaybackService.EXTRA_PLAYING, call.getBoolean("playing", false));
+        ContextCompat.startForegroundService(getContext(), intent);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void load(PluginCall call) {
+        loadSource(call, call.getBoolean("autoPlay", true));
+    }
+
+    @PluginMethod
+    public void unload(PluginCall call) {
+        Intent intent = MediaPlaybackService.startIntent(getContext(), MediaPlaybackService.ACTION_UNLOAD);
+        intent.putExtra(MediaPlaybackService.EXTRA_TITLE, call.getString("title", "Sawt"));
+        intent.putExtra(MediaPlaybackService.EXTRA_POSITION, secondsToMillis(call.getDouble("position", 0.0)));
+        intent.putExtra(MediaPlaybackService.EXTRA_PLAYING, call.getBoolean("playing", false));
+        ContextCompat.startForegroundService(getContext(), intent);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void playUri(PluginCall call) {
+        loadSource(call, true);
+    }
+
+    private void loadSource(PluginCall call, boolean autoPlay) {
+        String uri = call.getString("uri");
+        if (uri == null || uri.trim().isEmpty()) {
+            call.reject("Для MediaPlayer не передан URI источника.");
+            return;
+        }
+        Intent intent = MediaPlaybackService.startIntent(getContext(), MediaPlaybackService.ACTION_LOAD);
+        intent.putExtra(MediaPlaybackService.EXTRA_URI, uri);
+        intent.putExtra(MediaPlaybackService.EXTRA_TITLE, call.getString("title", "Sawt"));
+        intent.putExtra(MediaPlaybackService.EXTRA_POSITION, secondsToMillis(call.getDouble("position", 0.0)));
+        intent.putExtra(MediaPlaybackService.EXTRA_AUTOPLAY, autoPlay);
+        intent.putExtra(MediaPlaybackService.EXTRA_VOLUME, call.getFloat("volume", 1f));
+        ContextCompat.startForegroundService(getContext(), intent);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void getLocalFileUri(PluginCall call) {
+        String transferId = safeTransferId(call.getString("transferId"));
+        if (transferId == null) {
+            call.reject("Некорректный идентификатор локального файла.");
+            return;
+        }
+        String extension = fileExtension(call.getString("fileName", "audio.bin"));
+        File file = new File(new File(getContext().getCacheDir(), "sawt-media"), transferId + "." + extension);
+        File complete = new File(file.getPath() + ".complete");
+        JSObject result = new JSObject();
+        result.put("uri", file.isFile() && file.length() > 0 && complete.isFile()
+            ? Uri.fromFile(file).toString() : "");
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void beginLocalFile(PluginCall call) {
+        String transferId = safeTransferId(call.getString("transferId"));
+        if (transferId == null) {
+            call.reject("Некорректный идентификатор локального файла.");
+            return;
+        }
+        String extension = fileExtension(call.getString("fileName", "audio.bin"));
+        File directory = new File(getContext().getCacheDir(), "sawt-media");
+        if (!directory.exists() && !directory.mkdirs()) {
+            call.reject("Не удалось создать кэш для нативного воспроизведения.");
+            return;
+        }
+        File file = new File(directory, transferId + "." + extension);
+        try {
+            FileOutputStream previous = transferStreams.remove(transferId);
+            if (previous != null) previous.close();
+            File complete = new File(file.getPath() + ".complete");
+            if (complete.exists() && !complete.delete()) {
+                call.reject("Не удалось обновить нативный кэш.");
+                return;
+            }
+            if (file.exists() && !file.delete()) {
+                call.reject("Не удалось заменить файл в нативном кэше.");
+                return;
+            }
+            transferStreams.put(transferId, new FileOutputStream(file, false));
+            transferFiles.put(transferId, file);
+            call.resolve();
+        } catch (IOException exception) {
+            call.reject("Не удалось подготовить локальный аудиофайл.", exception);
+        }
+    }
+
+    @PluginMethod
+    public void writeLocalFileChunk(PluginCall call) {
+        String transferId = safeTransferId(call.getString("transferId"));
+        FileOutputStream stream = transferId == null ? null : transferStreams.get(transferId);
+        String data = call.getString("data");
+        if (stream == null || data == null) {
+            call.reject("Локальный файловый поток не открыт.");
+            return;
+        }
+        try {
+            stream.write(Base64.decode(data, Base64.DEFAULT));
+            call.resolve();
+        } catch (IllegalArgumentException | IOException exception) {
+            call.reject("Не удалось записать часть локального файла.", exception);
+        }
+    }
+
+    @PluginMethod
+    public void finishLocalFile(PluginCall call) {
+        String transferId = safeTransferId(call.getString("transferId"));
+        FileOutputStream stream = transferId == null ? null : transferStreams.remove(transferId);
+        File file = transferId == null ? null : transferFiles.remove(transferId);
+        if (stream == null || file == null) {
+            call.reject("Локальный файловый поток не найден.");
+            return;
+        }
+        try {
+            stream.close();
+            if (!new File(file.getPath() + ".complete").createNewFile()) {
+                call.reject("Не удалось отметить готовую копию файла.");
+                return;
+            }
+            JSObject result = new JSObject();
+            result.put("uri", Uri.fromFile(file).toString());
+            call.resolve(result);
+        } catch (IOException exception) {
+            call.reject("Не удалось завершить запись локального файла.", exception);
+        }
+    }
+
+    @PluginMethod
+    public void play(PluginCall call) {
+        sendCommand(call, MediaPlaybackService.ACTION_PLAY);
+    }
+
+    @PluginMethod
+    public void pause(PluginCall call) {
+        sendCommand(call, MediaPlaybackService.ACTION_PAUSE);
+    }
+
+    @PluginMethod
+    public void seekTo(PluginCall call) {
+        Intent intent = MediaPlaybackService.startIntent(getContext(), MediaPlaybackService.ACTION_SEEK);
+        intent.putExtra(MediaPlaybackService.EXTRA_POSITION, secondsToMillis(call.getDouble("position", 0.0)));
+        ContextCompat.startForegroundService(getContext(), intent);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setVolume(PluginCall call) {
+        Intent intent = MediaPlaybackService.startIntent(getContext(), MediaPlaybackService.ACTION_VOLUME);
+        intent.putExtra(MediaPlaybackService.EXTRA_VOLUME, call.getFloat("volume", 1f));
+        ContextCompat.startForegroundService(getContext(), intent);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setModes(PluginCall call) {
+        String repeat = call.getString("repeat");
+        if (!"off".equals(repeat) && !"all".equals(repeat) && !"one".equals(repeat)) {
+            call.reject("Некорректный режим повтора.");
+            return;
+        }
+        Intent intent = MediaPlaybackService.startIntent(getContext(), MediaPlaybackService.ACTION_MODES);
+        intent.putExtra(MediaPlaybackService.EXTRA_REPEAT, repeat);
+        intent.putExtra(MediaPlaybackService.EXTRA_SHUFFLE, call.getBoolean("shuffle", false));
+        try {
+            getContext().startService(intent);
+            call.resolve();
+        } catch (IllegalStateException exception) {
+            call.reject("Не удалось синхронизировать режимы воспроизведения.", exception);
+        }
+    }
+
+    @PluginMethod
+    public void getStatus(PluginCall call) {
+        android.content.SharedPreferences prefs = getContext().getSharedPreferences(
+            MediaPlaybackService.PREFS, Context.MODE_PRIVATE);
+        JSObject result = new JSObject();
+        result.put("title", prefs.getString("title", "Sawt"));
+        result.put("uri", prefs.getString("uri", ""));
+        result.put("state", prefs.getString("state", "idle"));
+        result.put("isPlaying", prefs.getBoolean("isPlaying", false));
+        result.put("position", prefs.getLong("position", 0) / 1000.0);
+        result.put("duration", prefs.getLong("duration", 0) / 1000.0);
+        result.put("error", prefs.getString("error", ""));
+        result.put("repeat", prefs.getString("repeat", "off"));
+        result.put("shuffle", prefs.getBoolean("shuffle", false));
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void stop(PluginCall call) {
+        getContext().stopService(MediaPlaybackService.startIntent(getContext(), MediaPlaybackService.ACTION_STOP));
+        call.resolve();
+    }
+
+    private void sendCommand(PluginCall call, String action) {
+        ContextCompat.startForegroundService(getContext(), MediaPlaybackService.startIntent(getContext(), action));
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void requestNotificationPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+            || ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) {
+            resolvePermission(call, true);
+            return;
+        }
+        requestPermissionForAlias("notifications", call, "notificationPermissionCallback");
+    }
+
+    @PermissionCallback
+    private void notificationPermissionCallback(PluginCall call) {
+        resolvePermission(call, getPermissionState("notifications") == PermissionState.GRANTED);
+    }
+
+    private void resolvePermission(PluginCall call, boolean granted) {
+        JSObject result = new JSObject();
+        result.put("granted", granted);
+        call.resolve(result);
+    }
+
+    private long secondsToMillis(double seconds) {
+        return Math.max(0, Math.round(seconds * 1000));
+    }
+
+    @Nullable
+    private String safeTransferId(@Nullable String value) {
+        if (value == null || !value.matches("[A-Za-z0-9_-]{1,80}")) return null;
+        return value;
+    }
+
+    private String fileExtension(String fileName) {
+        int dot = fileName.lastIndexOf('.');
+        if (dot < 0 || dot == fileName.length() - 1) return "bin";
+        String extension = fileName.substring(dot + 1).toLowerCase();
+        return extension.matches("[a-z0-9]{1,8}") ? extension : "bin";
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        if (statusReceiver != null) {
+            getContext().unregisterReceiver(statusReceiver);
+            statusReceiver = null;
+        }
+        for (FileOutputStream stream : transferStreams.values()) {
+            try {
+                stream.close();
+            } catch (IOException ignored) {
+            }
+        }
+        transferStreams.clear();
+        transferFiles.clear();
+        super.handleOnDestroy();
+    }
+}
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\java\com\sawt\player\MediaPlaybackService.java =====
+package com.sawt.player;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.media.MediaPlayer;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
+
+import androidx.annotation.Nullable;
+import androidx.core.app.NotificationCompat;
+import androidx.media.app.NotificationCompat.MediaStyle;
+import android.support.v4.media.MediaMetadataCompat;
+import android.support.v4.media.session.MediaSessionCompat;
+import android.support.v4.media.session.PlaybackStateCompat;
+
+import java.io.IOException;
+
+public class MediaPlaybackService extends Service {
+    public static final String ACTION_CONTROL = "com.sawt.player.MEDIA_CONTROL";
+    public static final String ACTION_STATUS = "com.sawt.player.MEDIA_STATUS";
+    public static final String EXTRA_CONTROL = "control";
+    public static final String ACTION_PREPARE = "com.sawt.player.PREPARE";
+    public static final String ACTION_UNLOAD = "com.sawt.player.UNLOAD";
+    public static final String ACTION_LOAD = "com.sawt.player.LOAD";
+    public static final String ACTION_PLAY = "com.sawt.player.PLAY";
+    public static final String ACTION_PAUSE = "com.sawt.player.PAUSE";
+    public static final String ACTION_SEEK = "com.sawt.player.SEEK";
+    public static final String ACTION_STOP = "com.sawt.player.STOP";
+    public static final String ACTION_VOLUME = "com.sawt.player.VOLUME";
+    public static final String ACTION_MODES = "com.sawt.player.MODES";
+    public static final String ACTION_TOGGLE_REPEAT = "com.sawt.player.TOGGLE_REPEAT";
+    public static final String ACTION_TOGGLE_SHUFFLE = "com.sawt.player.TOGGLE_SHUFFLE";
+
+    public static final String EXTRA_URI = "uri";
+    public static final String EXTRA_TITLE = "title";
+    public static final String EXTRA_POSITION = "position";
+    public static final String EXTRA_AUTOPLAY = "autoPlay";
+    public static final String EXTRA_DURATION = "duration";
+    public static final String EXTRA_PLAYING = "playing";
+    public static final String EXTRA_VOLUME = "volume";
+    public static final String EXTRA_REPEAT = "repeat";
+    public static final String EXTRA_SHUFFLE = "shuffle";
+
+    public static final String PREFS = "sawt_native_player";
+    private static final String CHANNEL_ID = "sawt_media_playback";
+    private static final int NOTIFICATION_ID = 4107;
+    private static final long STATUS_INTERVAL_MS = 1000;
+
+    // очередь {id, uri, title}: переключение без участия WebView
+    static volatile java.util.List<String[]> queue = new java.util.ArrayList<>();
+
+    private int queueIndex() {
+        java.util.List<String[]> q = queue;
+        for (int i = 0; i < q.size(); i++) if (q.get(i)[1].equals(sourceUri)) return i;
+        return -1;
+    }
+
+    private boolean skip(int dir, boolean ended) {
+        java.util.List<String[]> q = queue;
+        int i = queueIndex();
+        if (mediaPlayer == null || i < 0) return false;
+        int size = q.size();
+        int n = i + dir;
+        if (shuffleEnabled && size > 1) n = (i + 1 + new java.util.Random().nextInt(size - 1)) % size;
+        else if (ended && "off".equals(repeatMode) && n >= size) return false;
+        String[] next = q.get((n + size) % size);
+        loadSource(startIntent(this, ACTION_LOAD)
+            .putExtra(EXTRA_URI, next[1]).putExtra(EXTRA_TITLE, next[2])
+            .putExtra(EXTRA_VOLUME, volume).putExtra(EXTRA_AUTOPLAY, true));
+        sendBroadcast(new Intent(ACTION_CONTROL).setPackage(getPackageName())
+            .putExtra(EXTRA_CONTROL, "trackchange").putExtra("trackId", next[0]));
+        return true;
+    }
+
+    private void toggleMode(String mode) {
+        if ("shuffle".equals(mode)) shuffleEnabled = !shuffleEnabled;
+        else repeatMode = "off".equals(repeatMode) ? "all" : "all".equals(repeatMode) ? "one" : "off";
+        updatePlayerLooping();
+        persistModes();
+        persistState();
+        sendControl(mode);
+        updateSessionAndNotification();
+        sendStatus();
+    }
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private MediaSessionCompat mediaSession;
+    private MediaPlayer mediaPlayer;
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
+    private PowerManager.WakeLock wakeLock;
+    private AudioAttributes audioAttributes;
+    private String title = "Sawt";
+    private String sourceUri = "";
+    private String state = "idle";
+    private long position;
+    private long duration;
+    private long stateUpdatedAt;
+    private float volume = 1f;
+    private boolean wantsPlay;
+    private boolean hasAudioFocus;
+    private boolean foreground;
+    private boolean prepared;
+    private boolean modeSyncOnly;
+    private String repeatMode = "off";
+    private boolean shuffleEnabled;
+
+    private final Runnable statusTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (mediaPlayer == null || !mediaPlayer.isPlaying()) return;
+            position = currentPosition();
+            stateUpdatedAt = SystemClock.elapsedRealtime();
+            persistState();
+            updateSessionAndNotification();
+            sendStatus();
+            handler.postDelayed(this, STATUS_INTERVAL_MS);
+        }
+    };
+
+    private final AudioManager.OnAudioFocusChangeListener focusChangeListener = focusChange -> {
+        if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+            if (mediaPlayer != null) mediaPlayer.setVolume(volume, volume);
+            if (wantsPlay) startNativePlayback();
+        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            if (mediaPlayer != null && isPrepared()) mediaPlayer.setVolume(volume * 0.2f, volume * 0.2f);
+        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            pauseForFocusLoss();
+        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+            wantsPlay = false;
+            pauseNative(true);
+        }
+    };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        createNotificationChannel();
+        audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
+        audioAttributes = new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build();
+        audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(audioAttributes)
+            .setOnAudioFocusChangeListener(focusChangeListener, handler)
+            .setWillPauseWhenDucked(true)
+            .build();
+
+        mediaSession = new MediaSessionCompat(this, "SawtPlayback");
+        mediaSession.setFlags(
+            MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS
+                | MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS
+        );
+        mediaSession.setCallback(new MediaSessionCompat.Callback() {
+            @Override
+            public void onPlay() {
+                if (mediaPlayer == null) {
+                    state = "webview_playing";
+                    sendControl("play");
+                    updateSessionAndNotification();
+                    persistState();
+                } else {
+                    playNative();
+                }
+            }
+
+            @Override
+            public void onPause() {
+                if (mediaPlayer == null) {
+                    state = "webview_paused";
+                    updateSessionAndNotification();
+                    persistState();
+                    sendStatus();
+                    sendControl("pause");
+                } else {
+                    pauseNative(true);
+                }
+            }
+
+            @Override
+            public void onSeekTo(long seekPosition) {
+                if (mediaPlayer == null) {
+                    position = Math.max(0, seekPosition);
+                    persistState();
+                    updateSessionAndNotification();
+                    sendControl("seekto", position);
+                } else seekNative(seekPosition);
+            }
+
+            @Override
+            public void onSkipToNext() {
+                if (!skip(1, false)) sendControl("nexttrack");
+            }
+
+            @Override
+            public void onSkipToPrevious() {
+                if (!skip(-1, false)) sendControl("previoustrack");
+            }
+
+            @Override
+            public void onCustomAction(String action, android.os.Bundle extras) {
+                toggleMode(action);
+            }
+
+            @Override
+            public void onStop() {
+                stopNative();
+                sendControl("pause");
+            }
+        });
+        mediaSession.setActive(true);
+        android.content.SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String savedRepeat = prefs.getString("repeat", "off");
+        repeatMode = "all".equals(savedRepeat) || "one".equals(savedRepeat) ? savedRepeat : "off";
+        shuffleEnabled = prefs.getBoolean("shuffle", false);
+    }
+
+    @Override
+    public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
+        String action = intent == null ? ACTION_PLAY : intent.getAction();
+        if (ACTION_STOP.equals(action)) {
+            stopNative();
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            foreground = false;
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        if (ACTION_MODES.equals(action)) {
+            if (intent != null) {
+                String requestedRepeat = intent.getStringExtra(EXTRA_REPEAT);
+                if ("off".equals(requestedRepeat) || "all".equals(requestedRepeat) || "one".equals(requestedRepeat)) {
+                    repeatMode = requestedRepeat;
+                }
+                shuffleEnabled = intent.getBooleanExtra(EXTRA_SHUFFLE, shuffleEnabled);
+            }
+            updatePlayerLooping();
+            persistModes();
+            if (foreground) updateSessionAndNotification();
+            else {
+                modeSyncOnly = true;
+                stopSelf(startId);
+            }
+            return START_NOT_STICKY;
+        }
+
+        ensureForeground();
+        if (ACTION_PREPARE.equals(action)) {
+            if (intent != null) {
+                title = intent.getStringExtra(EXTRA_TITLE) == null ? title : intent.getStringExtra(EXTRA_TITLE);
+                position = Math.max(0, intent.getLongExtra(EXTRA_POSITION, position));
+                state = intent.getBooleanExtra(EXTRA_PLAYING, false) ? "webview_playing" : "webview_paused";
+            }
+            persistState();
+            updateSessionAndNotification();
+            sendStatus();
+        } else if (ACTION_LOAD.equals(action)) {
+            loadSource(intent);
+        } else if (ACTION_UNLOAD.equals(action)) {
+            releasePlayer();
+            if (intent != null) {
+                title = intent.getStringExtra(EXTRA_TITLE) == null ? title : intent.getStringExtra(EXTRA_TITLE);
+                position = Math.max(0, intent.getLongExtra(EXTRA_POSITION, position));
+                state = intent.getBooleanExtra(EXTRA_PLAYING, false) ? "webview_playing" : "webview_paused";
+            } else {
+                state = "webview_paused";
+            }
+            persistState();
+            updateSessionAndNotification();
+            sendStatus();
+        } else if (ACTION_PLAY.equals(action)) {
+            if (mediaPlayer == null) {
+                state = "webview_playing";
+                updateSessionAndNotification();
+                persistState();
+                sendControl("play");
+            } else playNative();
+        } else if (ACTION_PAUSE.equals(action)) {
+            if (mediaPlayer == null) {
+                state = "webview_paused";
+                updateSessionAndNotification();
+                persistState();
+                sendControl("pause");
+            } else pauseNative(true);
+        } else if (ACTION_SEEK.equals(action)) {
+            seekNative(intent == null ? 0 : intent.getLongExtra(EXTRA_POSITION, 0));
+        } else if (ACTION_VOLUME.equals(action) && intent != null) {
+            volume = intent.getFloatExtra(EXTRA_VOLUME, volume);
+            if (mediaPlayer != null) mediaPlayer.setVolume(volume, volume);
+        } else if (ACTION_TOGGLE_REPEAT.equals(action)) {
+            repeatMode = "off".equals(repeatMode) ? "all" : "all".equals(repeatMode) ? "one" : "off";
+            updatePlayerLooping();
+            persistModes();
+            persistState();
+            sendControl("repeat");
+        } else if (ACTION_TOGGLE_SHUFFLE.equals(action)) {
+            shuffleEnabled = !shuffleEnabled;
+            persistState();
+            sendControl("shuffle");
+        }
+        updateSessionAndNotification();
+        sendStatus();
+        return START_NOT_STICKY;
+    }
+
+    private void loadSource(Intent intent) {
+        releasePlayer();
+        sourceUri = intent.getStringExtra(EXTRA_URI);
+        title = intent.getStringExtra(EXTRA_TITLE) == null ? "Sawt" : intent.getStringExtra(EXTRA_TITLE);
+        position = Math.max(0, intent.getLongExtra(EXTRA_POSITION, 0));
+        wantsPlay = intent.getBooleanExtra(EXTRA_AUTOPLAY, true);
+        volume = intent.getFloatExtra(EXTRA_VOLUME, 1f);
+        duration = 0;
+        if (sourceUri == null || sourceUri.trim().isEmpty()) {
+            fail("Пустой адрес аудиофайла.");
+            return;
+        }
+
+        state = "preparing";
+        try {
+            MediaPlayer player = new MediaPlayer();
+            mediaPlayer = player;
+            player.setAudioAttributes(audioAttributes);
+            player.setVolume(volume, volume);
+            player.setOnPreparedListener(preparedPlayer -> {
+                if (preparedPlayer != mediaPlayer) return;
+                prepared = true;
+                updatePlayerLooping();
+                duration = Math.max(0, preparedPlayer.getDuration());
+                if (position > 0) preparedPlayer.seekTo((int) Math.min(position, duration));
+                if (wantsPlay) startNativePlayback();
+                else {
+                    state = "paused";
+                    stateUpdatedAt = SystemClock.elapsedRealtime();
+                    updateSessionAndNotification();
+                    persistState();
+                    sendStatus();
+                }
+            });
+            player.setOnCompletionListener(completedPlayer -> {
+                if (completedPlayer != mediaPlayer) return;
+                // Handle a mode change arriving at the end of playback.
+                if ("one".equals(repeatMode) && wantsPlay) {
+                    position = 0;
+                    updatePlayerLooping();
+                    startNativePlayback();
+                    return;
+                }
+                if (skip(1, true)) return;
+                position = duration;
+                wantsPlay = false;
+                state = "ended";
+                stateUpdatedAt = SystemClock.elapsedRealtime();
+                releaseAudioFocus();
+                releaseWakeLock();
+                handler.removeCallbacks(statusTicker);
+                updateSessionAndNotification();
+                refreshNotification();
+                persistState();
+                sendControl("ended");
+                sendStatus();
+            });
+            player.setOnSeekCompleteListener(seekedPlayer -> {
+                position = currentPosition();
+                stateUpdatedAt = SystemClock.elapsedRealtime();
+                updateSessionAndNotification();
+                persistState();
+                sendStatus();
+            });
+            player.setOnErrorListener((failedPlayer, what, extra) -> {
+                fail("MediaPlayer error " + what + "/" + extra);
+                return true;
+            });
+
+            Uri uri = Uri.parse(sourceUri);
+            String scheme = uri.getScheme();
+            if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+                player.setDataSource(sourceUri);
+            } else if (scheme != null) {
+                player.setDataSource(this, uri);
+            } else {
+                player.setDataSource(sourceUri);
+            }
+            player.prepareAsync();
+        } catch (IOException | IllegalArgumentException | SecurityException exception) {
+            fail("Не удалось открыть источник: " + exception.getMessage());
+            return;
+        }
+        updateSessionAndNotification();
+        refreshNotification();
+        persistState();
+    }
+
+    private void updatePlayerLooping() {
+        if (mediaPlayer != null && isPrepared()) {
+            mediaPlayer.setLooping("one".equals(repeatMode));
+        }
+    }
+
+    private void playNative() {
+        wantsPlay = true;
+        if (mediaPlayer == null) {
+            state = "webview_playing";
+            persistState();
+            updateSessionAndNotification();
+            sendControl("play");
+            sendStatus();
+            return;
+        }
+        if (isPrepared()) startNativePlayback();
+        else {
+            state = "preparing";
+            persistState();
+            updateSessionAndNotification();
+        }
+    }
+
+    private void startNativePlayback() {
+        if (mediaPlayer == null || !isPrepared()) return;
+        if (!requestAudioFocus()) {
+            wantsPlay = false;
+            state = "focus_denied";
+            releaseWakeLock();
+            persistState();
+            updateSessionAndNotification();
+            sendStatus();
+            return;
+        }
+        try {
+            mediaPlayer.setVolume(volume, volume);
+            if (!mediaPlayer.isPlaying()) mediaPlayer.start();
+            wantsPlay = true;
+            state = "playing";
+            position = currentPosition();
+            stateUpdatedAt = SystemClock.elapsedRealtime();
+            acquireWakeLock();
+            handler.removeCallbacks(statusTicker);
+            handler.postDelayed(statusTicker, STATUS_INTERVAL_MS);
+            updateSessionAndNotification();
+            persistState();
+            sendStatus();
+        } catch (IllegalStateException exception) {
+            fail("MediaPlayer не смог начать воспроизведение: " + exception.getMessage());
+        }
+    }
+
+    private void pauseNative(boolean abandonFocus) {
+        wantsPlay = false;
+        if (mediaPlayer != null && isPrepared()) {
+            try {
+                if (mediaPlayer.isPlaying()) mediaPlayer.pause();
+                position = currentPosition();
+                state = "paused";
+            } catch (IllegalStateException exception) {
+                state = "error";
+            }
+        } else if (mediaPlayer == null) {
+            state = "idle";
+        }
+        stateUpdatedAt = SystemClock.elapsedRealtime();
+        handler.removeCallbacks(statusTicker);
+        releaseWakeLock();
+        if (abandonFocus) releaseAudioFocus();
+        updateSessionAndNotification();
+        persistState();
+        sendStatus();
+    }
+
+    private void pauseForFocusLoss() {
+        if (mediaPlayer != null && isPrepared()) {
+            try {
+                if (mediaPlayer.isPlaying()) mediaPlayer.pause();
+                position = currentPosition();
+                state = "focus_lost";
+            } catch (IllegalStateException exception) {
+                state = "error";
+                wantsPlay = false;
+            }
+        }
+        handler.removeCallbacks(statusTicker);
+        releaseWakeLock();
+        stateUpdatedAt = SystemClock.elapsedRealtime();
+        updateSessionAndNotification();
+        persistState();
+        sendStatus();
+    }
+
+    private void seekNative(long seekPosition) {
+        position = Math.max(0, seekPosition);
+        if (mediaPlayer != null && isPrepared()) {
+            try {
+                mediaPlayer.seekTo((int) Math.min(position, duration > 0 ? duration : position));
+                position = currentPosition();
+            } catch (IllegalStateException exception) {
+                state = "error";
+            }
+        }
+        stateUpdatedAt = SystemClock.elapsedRealtime();
+        updateSessionAndNotification();
+        persistState();
+        sendStatus();
+    }
+
+    private void stopNative() {
+        wantsPlay = false;
+        releasePlayer();
+        state = "stopped";
+        position = 0;
+        duration = 0;
+        releaseAudioFocus();
+        releaseWakeLock();
+        handler.removeCallbacks(statusTicker);
+        updateSessionAndNotification();
+        persistState();
+        sendStatus();
+    }
+
+    private void releasePlayer() {
+        handler.removeCallbacks(statusTicker);
+        prepared = false;
+        if (mediaPlayer != null) {
+            mediaPlayer.setOnPreparedListener(null);
+            mediaPlayer.setOnCompletionListener(null);
+            mediaPlayer.setOnErrorListener(null);
+            mediaPlayer.release();
+            mediaPlayer = null;
+        }
+        releaseAudioFocus();
+        releaseWakeLock();
+    }
+
+    private boolean requestAudioFocus() {
+        if (hasAudioFocus) return true;
+        int result = audioManager.requestAudioFocus(audioFocusRequest);
+        hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        return hasAudioFocus;
+    }
+
+    private void releaseAudioFocus() {
+        if (hasAudioFocus && audioManager != null && audioFocusRequest != null) {
+            audioManager.abandonAudioFocusRequest(audioFocusRequest);
+        }
+        hasAudioFocus = false;
+    }
+
+    private boolean isPrepared() {
+        return mediaPlayer != null && prepared;
+    }
+
+    private long currentPosition() {
+        if (mediaPlayer != null && isPrepared()) {
+            try {
+                return Math.max(0, mediaPlayer.getCurrentPosition());
+            } catch (IllegalStateException ignored) {
+                return position;
+            }
+        }
+        return position;
+    }
+
+    private void fail(String message) {
+        wantsPlay = false;
+        releasePlayer();
+        state = "error";
+        releaseAudioFocus();
+        releaseWakeLock();
+        handler.removeCallbacks(statusTicker);
+        updateSessionAndNotification();
+        persistState(message);
+        sendStatus();
+    }
+
+    private void acquireWakeLock() {
+        if (wakeLock == null) {
+            PowerManager powerManager = getSystemService(PowerManager.class);
+            wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Sawt:NativeMediaPlayer");
+            wakeLock.setReferenceCounted(false);
+        }
+        if (!wakeLock.isHeld()) wakeLock.acquire();
+    }
+
+    private void releaseWakeLock() {
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+    }
+
+    private void ensureForeground() {
+        if (foreground) return;
+        startForeground(NOTIFICATION_ID, buildNotification());
+        foreground = true;
+    }
+
+    private void updateSessionAndNotification() {
+        if (mediaSession == null) return;
+        position = currentPosition();
+        if (mediaPlayer != null && isPrepared()) duration = Math.max(0, mediaPlayer.getDuration());
+        mediaSession.setMetadata(new MediaMetadataCompat.Builder()
+            .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, "Sawt")
+            .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, duration)
+            .build());
+        long actions = PlaybackStateCompat.ACTION_PLAY
+            | PlaybackStateCompat.ACTION_PAUSE
+            | PlaybackStateCompat.ACTION_PLAY_PAUSE
+            | PlaybackStateCompat.ACTION_SEEK_TO
+            | PlaybackStateCompat.ACTION_SKIP_TO_NEXT
+            | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+            | PlaybackStateCompat.ACTION_STOP;
+        int playbackState = isPlayingState()
+            ? PlaybackStateCompat.STATE_PLAYING
+            : "preparing".equals(state) ? PlaybackStateCompat.STATE_BUFFERING : PlaybackStateCompat.STATE_PAUSED;
+        mediaSession.setPlaybackState(new PlaybackStateCompat.Builder()
+            .setActions(actions)
+            .setState(playbackState, position, isPlayingState() ? 1f : 0f)
+            .addCustomAction("shuffle", shuffleEnabled ? "Перемешивание включено" : "Перемешивание выключено",
+                shuffleEnabled ? R.drawable.ic_shuffle_active : R.drawable.ic_shuffle)
+            .addCustomAction("repeat", "Повтор", "one".equals(repeatMode) ? R.drawable.ic_repeat_one_active
+                : "all".equals(repeatMode) ? R.drawable.ic_repeat_active : R.drawable.ic_repeat)
+            .build());
+        refreshNotification();
+    }
+
+    private Notification buildNotification() {
+        Intent launchIntent = getPackageManager().getLaunchIntentForPackage(getPackageName());
+        PendingIntent contentIntent = launchIntent == null ? null : PendingIntent.getActivity(
+            this, 0, launchIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        boolean playing = isPlayingState();
+        PendingIntent playbackIntent = PendingIntent.getService(
+            this, 1, startIntent(this, playing ? ACTION_PAUSE : ACTION_PLAY),
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent shuffleIntent = PendingIntent.getService(
+            this, 3, startIntent(this, ACTION_TOGGLE_SHUFFLE),
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent repeatIntent = PendingIntent.getService(
+            this, 4, startIntent(this, ACTION_TOGGLE_REPEAT),
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        return new NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_sawt_play)
+            .setContentTitle(title)
+            .setContentText("Sawt")
+            .setContentIntent(contentIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(new NotificationCompat.Action(
+                playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
+                playing ? "Пауза" : "Воспроизвести", playbackIntent))
+            .addAction(new NotificationCompat.Action(
+                shuffleEnabled ? R.drawable.ic_shuffle_active : R.drawable.ic_shuffle,
+                shuffleEnabled ? "Перемешивание включено" : "Перемешивание выключено", shuffleIntent))
+            .addAction(new NotificationCompat.Action(
+                "one".equals(repeatMode) ? R.drawable.ic_repeat_one_active
+                    : "all".equals(repeatMode) ? R.drawable.ic_repeat_active : R.drawable.ic_repeat,
+                "one".equals(repeatMode) ? "Повтор одного трека"
+                    : "all".equals(repeatMode) ? "Повтор плейлиста" : "Повтор выключен", repeatIntent))
+            .setStyle(new MediaStyle().setMediaSession(mediaSession.getSessionToken()).setShowActionsInCompactView(0, 1, 2))
+            .build();
+    }
+
+    private void refreshNotification() {
+        if (foreground) getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, buildNotification());
+    }
+
+    private void persistState() {
+        persistState("");
+    }
+
+    private void persistState(String error) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putString("title", title)
+            .putString("uri", sourceUri)
+            .putString("state", state)
+            .putString("error", error)
+            .putBoolean("isPlaying", isPlayingState())
+            .putLong("position", position)
+            .putLong("duration", duration)
+            .putString("repeat", repeatMode)
+            .putBoolean("shuffle", shuffleEnabled)
+            .apply();
+    }
+
+    private void persistModes() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putString("repeat", repeatMode)
+            .putBoolean("shuffle", shuffleEnabled)
+            .apply();
+    }
+
+    private void sendStatus() {
+        Intent intent = new Intent(ACTION_STATUS)
+            .setPackage(getPackageName())
+            .putExtra("title", title)
+            .putExtra("state", state)
+            .putExtra("isPlaying", isPlayingState())
+            .putExtra("position", position)
+            .putExtra("duration", duration)
+            .putExtra("error", getSharedPreferences(PREFS, MODE_PRIVATE).getString("error", ""))
+            .putExtra(EXTRA_REPEAT, repeatMode)
+            .putExtra(EXTRA_SHUFFLE, shuffleEnabled);
+        sendBroadcast(intent);
+    }
+
+    private boolean isPlayingState() {
+        return "playing".equals(state) || "webview_playing".equals(state);
+    }
+
+    private void sendControl(String action) {
+        sendControl(action, -1);
+    }
+
+    private void sendControl(String action, long seekPosition) {
+        Intent intent = new Intent(ACTION_CONTROL)
+            .setPackage(getPackageName())
+            .putExtra(EXTRA_CONTROL, action);
+        if (seekPosition >= 0) intent.putExtra(EXTRA_POSITION, seekPosition / 1000.0);
+        if ("repeat".equals(action) || "shuffle".equals(action)) {
+            intent.putExtra(EXTRA_REPEAT, repeatMode)
+                .putExtra(EXTRA_SHUFFLE, shuffleEnabled);
+        }
+        sendBroadcast(intent);
+    }
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(
+                CHANNEL_ID, "Воспроизведение Sawt", NotificationManager.IMPORTANCE_LOW);
+            channel.setDescription("Управление нативным воспроизведением Sawt");
+            getSystemService(NotificationManager.class).createNotificationChannel(channel);
+        }
+    }
+
+    @Nullable
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+    @Override
+public void onTaskRemoved(Intent rootIntent) {
+    if (!modeSyncOnly) {
+        stopNative();
+    }
+
+    stopForeground(true);
+    foreground = false;
+
+    NotificationManager manager =
+        (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+
+    if (manager != null) {
+        manager.cancel(NOTIFICATION_ID);
+    }
+
+    super.onTaskRemoved(rootIntent);
+    stopSelf();
+}
+    @Override
+public void onDestroy() {
+    handler.removeCallbacksAndMessages(null);
+    if (!modeSyncOnly) stopNative();
+    if (mediaSession != null) {
+        mediaSession.setActive(false);
+        mediaSession.release();
+        mediaSession = null;
+    }
+    super.onDestroy();
+}
+    public static Intent startIntent(Context context, String action) {
+        return new Intent(context, MediaPlaybackService.class).setAction(action);
+    }
+}
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\drawable\ic_launcher_background.xml =====
+<?xml version="1.0" encoding="utf-8"?>
+<vector
+    android:height="108dp"
+    android:width="108dp"
+    android:viewportHeight="108"
+    android:viewportWidth="108"
+    xmlns:android="http://schemas.android.com/apk/res/android">
+    <path android:fillColor="#3DDC84"
+          android:pathData="M0,0h108v108h-108z"/>
+    <path android:fillColor="#00000000" android:pathData="M9,0L9,108"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M19,0L19,108"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M29,0L29,108"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M39,0L39,108"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M49,0L49,108"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M59,0L59,108"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M69,0L69,108"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M79,0L79,108"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M89,0L89,108"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M99,0L99,108"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M0,9L108,9"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M0,19L108,19"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M0,29L108,29"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M0,39L108,39"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M0,49L108,49"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M0,59L108,59"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M0,69L108,69"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M0,79L108,79"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M0,89L108,89"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M0,99L108,99"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M19,29L89,29"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M19,39L89,39"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M19,49L89,49"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M19,59L89,59"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M19,69L89,69"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M19,79L89,79"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M29,19L29,89"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M39,19L39,89"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M49,19L49,89"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M59,19L59,89"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M69,19L69,89"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+    <path android:fillColor="#00000000" android:pathData="M79,19L79,89"
+          android:strokeColor="#33FFFFFF" android:strokeWidth="0.8"/>
+</vector>
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\drawable\ic_repeat.xml =====
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="96dp" android:height="96dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFFFF" android:fillAlpha="0.4" android:pathData="M7,7h10v3l4,-4 -4,-4v3H5v6h2V7zM17,17H7v-3l-4,4 4,4v-3h12v-6h-2v4z"/>
+</vector>
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\drawable\ic_repeat_active.xml =====
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="96dp" android:height="96dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFFFF" android:pathData="M7,7h10v3l4,-4 -4,-4v3H5v6h2V7zM17,17H7v-3l-4,4 4,4v-3h12v-6h-2v4z"/>
+</vector>
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\drawable\ic_repeat_one_active.xml =====
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="96dp" android:height="96dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFFFF" android:pathData="M7,7h10v3l4,-4 -4,-4v3H5v6h2V7zM17,17H7v-3l-4,4 4,4v-3h12v-6h-2v4zM13,15V9h-1l-2,1v1h1.5v4H13z"/>
+</vector>
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\drawable\ic_sawt_play.xml =====
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="96dp" android:height="96dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFFFF" android:pathData="M8,5v14l11,-7z"/>
+</vector>
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\drawable\ic_shuffle.xml =====
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="96dp" android:height="96dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFFFF" android:fillAlpha="0.4" android:pathData="M10.59,9.17L5.41,4 4,5.41l5.17,5.17 1.42,-1.41zM14.5,4l2.04,2.04L4,18.59 5.41,20 17.96,7.46 20,9.5V4h-5.5zM14.83,13.41l-1.41,1.41 3.13,3.13L14.5,20H20v-5.5l-2.04,2.04 -3.13,-3.13z"/>
+</vector>
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\drawable\ic_shuffle_active.xml =====
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="96dp" android:height="96dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFFFF" android:pathData="M10.59,9.17L5.41,4 4,5.41l5.17,5.17 1.42,-1.41zM14.5,4l2.04,2.04L4,18.59 5.41,20 17.96,7.46 20,9.5V4h-5.5zM14.83,13.41l-1.41,1.41 3.13,3.13L14.5,20H20v-5.5l-2.04,2.04 -3.13,-3.13z"/>
+</vector>
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\drawable-v24\ic_launcher_foreground.xml =====
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportHeight="108"
+    android:viewportWidth="108">
+    <path
+        android:fillType="evenOdd"
+        android:pathData="M32,64C32,64 38.39,52.99 44.13,50.95C51.37,48.37 70.14,49.57 70.14,49.57L108.26,87.69L108,109.01L75.97,107.97L32,64Z"
+        android:strokeColor="#00000000"
+        android:strokeWidth="1">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="78.5885"
+                android:endY="90.9159"
+                android:startX="48.7653"
+                android:startY="61.0927"
+                android:type="linear">
+                <item
+                    android:color="#44000000"
+                    android:offset="0.0" />
+                <item
+                    android:color="#00000000"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="nonZero"
+        android:pathData="M66.94,46.02L66.94,46.02C72.44,50.07 76,56.61 76,64L32,64C32,56.61 35.56,50.11 40.98,46.06L36.18,41.19C35.45,40.45 35.45,39.3 36.18,38.56C36.91,37.81 38.05,37.81 38.78,38.56L44.25,44.05C47.18,42.57 50.48,41.71 54,41.71C57.48,41.71 60.78,42.57 63.68,44.05L69.11,38.56C69.84,37.81 70.98,37.81 71.71,38.56C72.44,39.3 72.44,40.45 71.71,41.19L66.94,46.02ZM62.94,56.92C64.08,56.92 65,56.01 65,54.88C65,53.76 64.08,52.85 62.94,52.85C61.8,52.85 60.88,53.76 60.88,54.88C60.88,56.01 61.8,56.92 62.94,56.92ZM45.06,56.92C46.2,56.92 47.13,56.01 47.13,54.88C47.13,53.76 46.2,52.85 45.06,52.85C43.92,52.85 43,53.76 43,54.88C43,56.01 43.92,56.92 45.06,56.92Z"
+        android:strokeColor="#00000000"
+        android:strokeWidth="1" />
+</vector>
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\layout\activity_main.xml =====
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.coordinatorlayout.widget.CoordinatorLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    tools:context=".MainActivity">
+
+    <WebView
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+</androidx.coordinatorlayout.widget.CoordinatorLayout>
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\mipmap-anydpi-v26\ic_launcher.xml =====
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background"/>
+    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+    <monochrome android:drawable="@mipmap/ic_launcher_foreground"/>
+</adaptive-icon>
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\mipmap-anydpi-v26\ic_launcher_round.xml =====
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background"/>
+    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+    <monochrome android:drawable="@mipmap/ic_launcher_foreground"/>
+</adaptive-icon>
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\values\ic_launcher_background.xml =====
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#FFFFFF</color>
+</resources>
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\values\strings.xml =====
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Sawt</string>
+    <string name="title_activity_main">Sawt</string>
+    <string name="package_name">com.sawt.player</string>
+    <string name="custom_url_scheme">com.sawt.player</string>
+</resources>
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\values\styles.xml =====
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- Base application theme. -->
+    <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+        <!-- Customize your theme here. -->
+        <item name="colorPrimary">@color/colorPrimary</item>
+        <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
+        <item name="colorAccent">@color/colorAccent</item>
+    </style>
+
+    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="windowActionBar">false</item>
+        <item name="windowNoTitle">true</item>
+        <item name="android:background">@null</item>
+    </style>
+
+
+    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+        <item name="android:background">@drawable/splash</item>
+    </style>
+</resources>
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\xml\config.xml =====
+<?xml version='1.0' encoding='utf-8'?>
+<widget version="1.0.0" xmlns="http://www.w3.org/ns/widgets" xmlns:cdv="http://cordova.apache.org/ns/1.0">
+  <access origin="*" />
+  
+  
+</widget>
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\src\main\res\xml\file_paths.xml =====
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-path name="my_images" path="." />
+    <cache-path name="my_cache_images" path="." />
+</paths>
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\package.json =====
+{"name":"sawt","private":true,"type":"module","scripts":{"dev":"vite","build":"tsc --noEmit && vite build","preview":"vite preview"},"dependencies":{"@capacitor/android":"^9.2.1","@capacitor/core":"^9.2.1","react":"^18.3.1","react-dom":"^18.3.1"},"devDependencies":{"@capacitor/cli":"^9.2.1","@tailwindcss/vite":"^4.0.0","@types/react":"^18.3.0","@types/react-dom":"^18.3.0","@vitejs/plugin-react":"^4.3.0","tailwindcss":"^4.0.0","typescript":"^5.6.0","vite":"^6.0.0"}}
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\capacitor.config.ts =====
+import type { CapacitorConfig } from '@capacitor/cli';
+
+const config: CapacitorConfig = {
+  appId: 'com.sawt.player',
+  appName: 'Sawt',
+  webDir: 'dist'
+};
+
+export default config;
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\vite.config.ts =====
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import tailwind from '@tailwindcss/vite';
+export default defineConfig({ base: './', plugins: [react(), tailwind()] });
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\tsconfig.json =====
+{"compilerOptions":{"target":"ES2022","lib":["ES2022","DOM","DOM.Iterable"],"module":"ESNext","moduleResolution":"Bundler","jsx":"react-jsx","strict":true,"noEmit":true,"skipLibCheck":true,"forceConsistentCasingInFileNames":true},"include":["src"]}
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\build.gradle =====
+// Top-level build file where you can add configuration options common to all sub-projects/modules.
+
+buildscript {
+    
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:9.4.1'
+        classpath 'com.google.gms:google-services:4.5.0'
+
+        // NOTE: Do not place your application dependencies here; they belong
+        // in the individual module build.gradle files
+    }
+}
+
+apply from: "variables.gradle"
+
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+task clean(type: Delete) {
+    delete rootProject.buildDir
+}
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\settings.gradle =====
+include ':app'
+
+apply from: 'capacitor.settings.gradle'
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\gradle.properties =====
+# Project-wide Gradle settings.
+
+# IDE (e.g. Android Studio) users:
+# Gradle settings configured through the IDE *will override*
+# any settings specified in this file.
+
+# For more details on how to configure your build environment visit
+# http://www.gradle.org/docs/current/userguide/build_environment.html
+
+# Specifies the JVM arguments used for the daemon process.
+# The setting is particularly useful for tweaking memory settings.
+org.gradle.jvmargs=-Xmx1536m
+
+# When configured, Gradle will run in incubating parallel mode.
+# This option should only be used with decoupled projects. More details, visit
+# http://www.gradle.org/docs/current/userguide/multi_project_builds.html#sec:decoupled_projects
+# org.gradle.parallel=true
+
+# AndroidX package structure to make it clearer which packages are bundled with the
+# Android operating system, and which are packaged with your app's APK
+# https://developer.android.com/topic/libraries/support-library/androidx-rn
+android.useAndroidX=true
+
+
+===== FILE: C:\Users\hp\Downloads\Telegram Desktop\sawt\android\app\build.gradle =====
+apply plugin: 'com.android.application'
+
+def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion
+def androidxCoordinatorLayoutVersion = rootProject.ext.androidxCoordinatorLayoutVersion
+def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
+def junitVersion = rootProject.ext.junitVersion
+def androidxJunitVersion = rootProject.ext.androidxJunitVersion
+def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
+
+android {
+    namespace = "com.sawt.player"
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "com.sawt.player"
+        minSdkVersion rootProject.ext.minSdkVersion
+        versionCode 1
+        versionName "1.0"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation "androidx.media:media:1.7.0"
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+}
+
+apply from: 'capacitor.build.gradle'
+
+try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+        apply plugin: 'com.google.gms.google-services'
+    }
+} catch(Exception e) {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}
+
+
