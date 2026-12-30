@@ -1917,15 +1917,13 @@ export default function App() {
               >
                 {favs.includes(menuTrack.id) ? 'Убрать из избранного' : 'В избранное'}
               </button>
-              <label className="flex !h-11 cursor-pointer items-center justify-center rounded-xl bg-[#1d353c] px-2 text-sm font-medium text-[#e8f0ee]">
+              <button
+                type="button"
+                onClick={() => { const id = menuTrack.id; setMenuTrackId(null); setCoverPickerTrackId(id); }}
+                className="flex !h-11 items-center justify-center !rounded-xl !bg-[#1d353c] !px-2 !py-0 !text-sm font-medium !text-[#e8f0ee]"
+              >
                 Обложка
-                <input
-                  hidden
-                  type="file"
-                  accept="image/*"
-                  onChange={e => { const input = e.currentTarget; const file = input.files?.[0]; const targetId = menuTrack.id; if (!file) return; void setTrackCover(targetId, file).finally(() => { input.value = ''; setMenuTrackId(null); }); }}
-                />
-              </label>
+              </button>
             </div>
 
             <div className="grid grid-cols-1 gap-2">
@@ -2102,18 +2100,11 @@ export default function App() {
                   ) : (
                     <span className="min-w-0 flex-1 truncate text-sm">{t.name}</span>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => setCoverPickerTrackId(t.id)}
-                    className="cursor-pointer rounded-lg bg-[#1d353c] px-3 py-1.5 text-xs font-medium text-[#e8f0ee]"
-                  >
-                    Обложка
-                  </button>
                 </li>
               ))}
             </ul>
           ) : (
-            <p className="text-sm text-white/50">Добавьте файл, чтобы настроить плейлисты и обложки.</p>
+            <p className="text-sm text-white/50">Добавьте файл, чтобы настроить плейлисты.</p>
           )}
           {!selectedPlaylist && library.length > 0 && <p className="text-xs text-white/55">Выберите плейлист, чтобы добавлять и удалять в нём треки.</p>}
           <button type="button" onClick={() => playlistDlg.current?.close()} className="!h-10 w-full !rounded-xl !bg-white/10 !py-0 !text-sm font-medium !text-[#e8f0ee]">Готово</button>
