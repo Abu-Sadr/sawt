@@ -637,29 +637,10 @@ export default function App() {
     if (play) {
       setRecents(items => [id, ...items.filter(x => x !== id)].slice(0, 50));
     }
-    if (isAndroidApp) {
-      const list = S.current.queue.length ? S.current.queue : S.current.library;
-      const idx = list.findIndex(x => x.id === id);
-      const neighbors: Track[] = [];
-      if (idx >= 0 && list.length > 1) {
-        const nextTrack = list[(idx + 1) % list.length];
-        const prevTrack = list[(idx - 1 + list.length) % list.length];
-        if (nextTrack && !nextTrack.url && nextTrack.id !== id) neighbors.push(nextTrack);
-        if (prevTrack && !prevTrack.url && prevTrack.id !== id && prevTrack.id !== nextTrack?.id) neighbors.push(prevTrack);
-      }
-      void (async () => {
-        if (!t.url) {
-          try {
-            await cacheNativeFile(t.id, t.name);
-          } catch (error) {
-            setStatus(`Нативная копия файла не подготовлена: ${error instanceof Error ? error.message : String(error)}`);
-          }
-        }
-        for (const item of neighbors) {
-          if (my !== token.current) return;
-          await cacheNativeFile(item.id, item.name).catch(() => {});
-        }
-      })();
+    if (isAndroidApp && !t.url) {
+      void cacheNativeFile(t.id, t.name).catch(error => {
+        setStatus(`Нативная копия файла не подготовлена: ${error instanceof Error ? error.message : String(error)}`);
+      });
     }
     act.current = null;
     playIntent.current = play;
