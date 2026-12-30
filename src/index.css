@@ -1,61 +1,90 @@
+
 @import "tailwindcss";
 
-@layer base {
-  html,
-  body {
-    background: #0f1f24;
-    color: #e8f0ee;
-    font-family: system-ui, -apple-system, sans-serif;
-    min-height: 100%;
-    padding-top: env(safe-area-inset-top);
-    padding-bottom: env(safe-area-inset-bottom);
-  }
-
-  button,
-  select,
-  .btn {
-    cursor: pointer;
-  }
-
-  input[type='range'] {
-    accent-color: #e3b65c;
-  }
-
-  input[type='text'],
-  input[type='url'] {
-    outline: none;
-  }
+:root {
+  color-scheme: dark;
+  background: #0f1f24;
+  color: #e8f0ee;
+  font-family: system-ui, sans-serif;
 }
 
-.sawt-range {
-  -webkit-appearance: none;
-  appearance: none;
-  height: 5px;
-  border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.16);
+html,
+body,
+#root {
+  min-height: 100%;
+  margin: 0;
+  background: #0f1f24;
 }
 
-.sawt-range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 9999px;
-  background: #e3b65c;
-  border: none;
+body {
+  padding-top: env(safe-area-inset-top);
 }
 
-.sawt-range::-moz-range-thumb {
-  width: 14px;
-  height: 14px;
-  border-radius: 9999px;
-  background: #e3b65c;
-  border: none;
+main {
+  color: #e8f0ee;
 }
 
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
+button,
+select,
+.btn {
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 14px;
+  background: #1d353c;
+  color: #e8f0ee;
+  cursor: pointer;
 }
-.no-scrollbar {
-  scrollbar-width: none;
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.on {
+  background: #e3b65c !important;
+  color: #0f1f24 !important;
+}
+
+input[type="search"],
+input[type="text"],
+input[type="url"],
+dialog select {
+  border: 1px solid #29434a;
+  border-radius: 12px;
+  padding: 10px;
+  background: #1d353c;
+  color: #e8f0ee;
+}
+
+input[type="search"] {
+  background: #1d353c !important;
+  color: #e8f0ee !important;
+}
+
+input::placeholder {
+  color: #8c9a9d;
+}
+
+input[type="range"] {
+  accent-color: #e3b65c;
+}
+
+.bg-violet-100 {
+  background: #1d353c !important;
+  color: #e8f0ee !important;
+}
+
+dialog {
+  margin: auto;
+  background: #142a30;
+  color: #e8f0ee;
+  border: 1px solid #29434a;
+  border-radius: 16px;
+  padding: 16px;
+  width: min(92vw, 340px);
+}
+
+dialog::backdrop {
+  background: #000b;
 }
