@@ -27,7 +27,7 @@ type NativePlaybackStatus = {
 };
 type NativeMediaPlaybackPlugin = {
   prepare(options: { title: string; position: number; playing: boolean }): Promise<void>;
-  load(options: { uri: string; title: string; position: number; autoPlay: boolean; volume: number }): Promise<void>;
+  load(options: { uri: string; title: string; position: number; autoPlay: boolean; volume?: number }): Promise<void>;
   playUri(options: { uri: string; title: string; position: number; volume: number }): Promise<void>;
   unload(options: { title: string; position: number; playing: boolean }): Promise<void>;
   play(): Promise<void>;
@@ -265,7 +265,6 @@ export default function App() {
         title: t.name,
         position,
         autoPlay: startAfterLoad,
-        volume: S.current.volume,
       });
       if (my !== nativeTransferToken.current || S.current.cur !== trackId) return;
       playIntent.current = startAfterLoad;
@@ -632,7 +631,7 @@ export default function App() {
         nativeHandoffElement.current = null;
         nativeLoadPending.current = false;
         setTime([at, 0]);
-        await nativeMediaPlayback.load({ uri, title: t.name, position: at, autoPlay: play, volume: S.current.volume });
+        await nativeMediaPlayback.load({ uri, title: t.name, position: at, autoPlay: play, volume: 1 });
         if (my !== token.current) return;
         setPlaying(play);
         setStatus('');
@@ -1127,7 +1126,6 @@ export default function App() {
   useEffect(() => {
     if (act.current) act.current.volume = volume;
     if (nativeHandoff.current) {
-      void nativeMediaPlayback.setVolume({ volume }).catch(() => setStatus('Не удалось изменить громкость нативного плеера.'));
     }
   }, [volume]);
   useEffect(() => {
