@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { load, save, getFile, putFile, delFile, getCover, putCover, delCover, delFiles, type Track } from './storage';
+import Playlists from './Playlists';
 
 type Repeat = 'off' | 'all' | 'one';
 type Playlist = { id: string; name: string; trackIds: string[] };
@@ -894,15 +895,6 @@ export default function App() {
       setPlaying(false);
     }
     setQueue(nextQueue);
-  }
-
-  function createPlaylist(name: string) {
-    const cleanName = name.trim();
-    if (!cleanName) return;
-    const playlist = { id: crypto.randomUUID(), name: cleanName, trackIds: [] };
-    setPlaylists(items => [...items, playlist]);
-    setActivePlaylist(playlist.id);
-    updateQueue([]);
   }
 
   function deletePlaylist(id: string) {
@@ -2052,64 +2044,21 @@ export default function App() {
         </form>
       </dialog>
 
-      {/* Диалог плейлистов */}
-      <dialog ref={playlistDlg} className="max-h-[85vh] w-[calc(100%-2rem)] max-w-lg overflow-auto rounded-2xl border border-white/10 bg-[#162a30] p-4 text-[#e8f0ee] backdrop:bg-black/60">
-        <div className="space-y-3">
-          <h2 className="text-lg font-semibold">Плейлисты</h2>
-          <form
-            className="flex gap-2"
-            onSubmit={e => {
-              e.preventDefault();
-              const form = e.currentTarget;
-              const name = new FormData(form).get('playlistName');
-              if (typeof name === 'string') createPlaylist(name);
-              form.reset();
-            }}
-          >
-            <label className="min-w-0 flex-1 text-xs text-white/65">
-              Новый плейлист
-              <input name="playlistName" type="text" maxLength={80} required className="mt-1 h-10 w-full rounded-xl bg-[#0f1f24] px-3 text-sm text-[#e8f0ee]" />
-            </label>
-            <button type="submit" className="!h-10 shrink-0 self-end !rounded-xl !bg-[#e3b65c] !px-4 !py-0 !text-sm font-semibold !text-[#0f1f24]">Создать</button>
-          </form>
-          <label className="block text-xs text-white/65">
-            Редактировать
-            <select value={activePlaylist} onChange={e => selectPlaylist(e.target.value)} className="mt-1 h-10 w-full rounded-xl bg-[#0f1f24] px-3 text-sm text-[#e8f0ee]">
-              <option value="">Выберите плейлист</option>
-              {playlists.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select>
-          </label>
-          {selectedPlaylist && (
-            <button
-              type="button"
-              onClick={() => deletePlaylist(selectedPlaylist.id)}
-              className="!h-10 w-full !rounded-xl !bg-rose-500/20 !py-0 !text-sm font-medium !text-rose-300"
-            >
-              Удалить плейлист «{selectedPlaylist.name}»
-            </button>
-          )}
-          {library.length > 0 ? (
-            <ul className="max-h-64 space-y-2 overflow-auto">
-              {library.map(t => (
-                <li key={t.id} className="flex flex-wrap items-center gap-2 border-b border-white/10 py-2">
-                  {selectedPlaylist ? (
-                    <label className="flex min-w-0 flex-1 items-center gap-2">
-                      <input type="checkbox" checked={selectedPlaylist.trackIds.includes(t.id)} onChange={e => togglePlaylistTrack(selectedPlaylist.id, t.id, e.target.checked)} className="h-4 w-4 shrink-0 accent-[#e3b65c]" />
-                      <span className="truncate text-sm">{t.name}</span>
-                    </label>
-                  ) : (
-                    <span className="min-w-0 flex-1 truncate text-sm">{t.name}</span>
-                  )}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="text-sm text-white/50">Добавьте файл, чтобы настроить плейлисты.</p>
-          )}
-          {!selectedPlaylist && library.length > 0 && <p className="text-xs text-white/55">Выберите плейлист, чтобы добавлять и удалять в нём треки.</p>}
-          <button type="button" onClick={() => playlistDlg.current?.close()} className="!h-10 w-full !rounded-xl !bg-white/10 !py-0 !text-sm font-medium !text-[#e8f0ee]">Готово</button>
-        </div>
-      </dialog>
+      {/* Плейлисты */}
+      <Playlists
+        dialogRef={playlistDlg}
+        playlists={playlists}
+        setPlaylists={setPlaylists}
+        library={library}
+        activePlaylist={activePlaylist}
+        onReset={() => selectPlaylist('')}
+        onDelete={deletePlaylist}
+        onPlay={(ids, startId, shuffled) => {
+          if (shuffled) { setShuffle(true); S.current.shuffle = true; }
+          playFrom(ids, startId);
+        }}
+        renderThumb={(id, className) => <TrackThumb id={id} revision={coverRevision} className={className} />}
+      />
           <dialog
         ref={coverDlg}
         onCancel={() => setCoverPickerTrackId(null)}
