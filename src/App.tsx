@@ -4,11 +4,27 @@ import { load, save, getFile, putFile, delFile, getCover, putCover, delCover, de
 
 type Repeat = 'off' | 'all' | 'one';
 type Playlist = { id: string; name: string; trackIds: string[] };
+type TrackMeta = { artist?: string; album?: string };
+type SectionTab = 'audio' | 'video' | 'artists' | 'albums';
 type AudioTrackInfo = { label: string; language: string; enabled: boolean };
 type VideoWithAudioTracks = HTMLVideoElement & { audioTracks?: ArrayLike<AudioTrackInfo> };
 type NativeMediaControl = {
-  trackId?: string; action: 'play' | 'pause' | 'ended' | 'nexttrack' | 'previoustrack' | 'seekto' | 'repeat' | 'shuffle'; position?: number; repeat?: Repeat; shuffle?: boolean };
-type NativePlaybackStatus = { title: string; state: string; isPlaying: boolean; position: number; duration: number; error: string; repeat?: Repeat; shuffle?: boolean };
+  trackId?: string;
+  action: 'play' | 'pause' | 'ended' | 'nexttrack' | 'previoustrack' | 'seekto' | 'repeat' | 'shuffle';
+  position?: number;
+  repeat?: Repeat;
+  shuffle?: boolean;
+};
+type NativePlaybackStatus = {
+  title: string;
+  state: string;
+  isPlaying: boolean;
+  position: number;
+  duration: number;
+  error: string;
+  repeat?: Repeat;
+  shuffle?: boolean;
+};
 type NativeMediaPlaybackPlugin = {
   prepare(options: { title: string; position: number; playing: boolean }): Promise<void>;
   load(options: { uri: string; title: string; position: number; autoPlay: boolean; volume: number }): Promise<void>;
@@ -55,19 +71,19 @@ export default function App() {
   const [shuffle, setShuffle] = useState(() => load('shuffle', false));
   const [volume, setVolume] = useState(() => load('volume', 1));
   const [direct, setDirect] = useState(false);
-  const [soundOnly, setSoundOnly] = useState(false);
-  const [videoReadyId, setVideoReadyId] = useState('');
+  const [soundOnly] = useState(false);
+  const [, setVideoReadyId] = useState('');
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState([0, 0]);
   const [status, setStatus] = useState('');
-  const [diagnostics, setDiagnostics] = useState({ pause: 'нет', shutter: 'команд пока нет' });
+  const [, setDiagnostics] = useState({ pause: 'нет', shutter: 'команд пока нет' });
   const [subs, setSubs] = useState('');
   const [sleep, setSleep] = useState(0);
   const [coverUrl, setCoverUrl] = useState('');
   const [coverType, setCoverType] = useState('image/png');
   const [coverRevision, setCoverRevision] = useState(0);
-  const [audioTrackOptions, setAudioTrackOptions] = useState<{ index: number; label: string }[]>([]);
-  const [selectedAudioTrack, setSelectedAudioTrack] = useState('-1');
+  const [, setAudioTrackOptions] = useState<{ index: number; label: string }[]>([]);
+  const [, setSelectedAudioTrack] = useState('-1');
   const a = useRef<HTMLAudioElement>(null), d = useRef<HTMLAudioElement>(null), v = useRef<HTMLVideoElement>(null);
   const act = useRef<HTMLMediaElement | null>(null), urls = useRef(new Map<string, string>()), token = useRef(0);
   const positionReady = useRef(false), playIntent = useRef(false);
@@ -81,6 +97,7 @@ export default function App() {
   const nativeDesiredPlaying = useRef(false);
   const nativeModesReady = useRef(false);
   const systemPauseAt = useRef(0);
+  const seekGuard = useRef<{ target: number; until: number } | null>(null);
   const nativeFileUris = useRef(new Map<string, string>()), nativeFileTransfers = useRef(new Map<string, Promise<string>>());
   const notificationPermissionRequested = useRef(false);
   const linkDlg = useRef<HTMLDialogElement>(null), playlistDlg = useRef<HTMLDialogElement>(null);
@@ -116,6 +133,24 @@ export default function App() {
     });
   };
 
+  function commitSeek(position: number) {
+    if (!Number.isFinite(position)) return;
+    const target = Math.max(0, position);
+    seekGuard.current = { target, until: Date.now() + 1200 };
+    setTime(prev => [target, prev[1]]);
+    save('time', target);
+    if (isAndroidApp && nativeHandoff.current) {
+      void nativeMediaPlayback
+        .seekTo({ position: target })
+        .catch(() => {
+          seekGuard.current = null;
+          setStatus('Не удалось перемотать нативный трек.');
+        });
+    } else if (act.current) {
+      act.current.currentTime = target;
+    }
+  }
+
   const cacheJobs = useRef(new Map<string, Promise<string>>());
   function cacheNativeFile(trackId: string, fileName: string): Promise<string> {
     let job = cacheJobs.current.get(trackId);
@@ -133,7 +168,6 @@ export default function App() {
     if (pending) return pending;
 
     const transfer = (async () => {
-      // Completed native copies survive app restarts until Android clears the cache.
       const existing = await nativeMediaPlayback.getLocalFileUri({ transferId: trackId, fileName })
         .catch(() => ({ uri: '' }));
       if (existing.uri) {
@@ -187,8 +221,6 @@ export default function App() {
       return;
     }
     if (!t.url && !nativeFileUris.current.has(trackId)) {
-      // Keep the WebView playing while the full local file is copied.
-      // Only hand off after the copy is ready and the app is in the background.
       playIntent.current = shouldPlay;
       if (shouldPlay && el.paused) void el.play().catch(() => { /* WebView may be suspended */ });
       const selection = token.current;
@@ -271,7 +303,6 @@ export default function App() {
   const restoreWebPlayback = (el: HTMLMediaElement, shouldPlay: boolean, position = el.currentTime) => {
     const track = S.current.queue.find(t => t.id === S.current.cur);
     if (track?.video && !document.hidden && v.current) {
-      // Rebind even when the previous handoff used the video element.
       switchMedia(v.current, shouldPlay, position);
     } else {
       if (Number.isFinite(position)) el.currentTime = position;
@@ -284,25 +315,33 @@ export default function App() {
     return picked.length ? picked : all;
   };
   const playFrom = (ids: string[], id: string) => {
-    S.current.order = ids;
-    setOrder(ids);
-    save('order', ids);
+    const nextOrder = ids.length ? [...ids] : [id];
+    S.current.order = nextOrder;
+    setOrder(nextOrder);
+    save('order', nextOrder);
     void open(id, true);
   };
 
-  // копируем очередь для системного плеера, чтобы кнопки работали в фоне
   useEffect(() => {
     if (!isAndroidApp) return;
     let stale = false;
     void (async () => {
       const items: { id: string; uri: string; title: string }[] = [];
       for (const t of scopeOf(queue, order)) {
-        const uri = t.url ?? await cacheNativeFile(t.id, t.name).catch(() => '');
-        if (stale) return;
+        let uri = t.url ?? nativeFileUris.current.get(t.id) ?? '';
+        if (!uri) {
+          const existing = await nativeMediaPlayback
+            .getLocalFileUri({ transferId: t.id, fileName: t.name })
+            .catch(() => ({ uri: '' }));
+          if (stale) return;
+          if (existing.uri) {
+            nativeFileUris.current.set(t.id, existing.uri);
+            uri = existing.uri;
+          }
+        }
         if (uri) items.push({ id: t.id, uri, title: t.name });
-        await nativeMediaPlayback.setQueue({ items }).catch(() => {});
       }
-      if (!queue.length) await nativeMediaPlayback.setQueue({ items }).catch(() => {});
+      if (!stale) await nativeMediaPlayback.setQueue({ items }).catch(() => {});
     })();
     return () => { stale = true; };
   }, [queue, order]);
@@ -318,7 +357,6 @@ export default function App() {
       const trackId = nativeHandoffTrack.current;
       nativeHandoffElement.current = null;
       nativeHandoffTrack.current = '';
-      // A load may already have been sent to the service.
       try {
         await nativeMediaPlayback.unload({
           title: S.current.queue.find(t => t.id === trackId)?.name ?? 'Sawt',
@@ -351,7 +389,6 @@ export default function App() {
       nativeLoadPending.current = false;
       nativeHandoffElement.current = null;
       nativeHandoffTrack.current = '';
-      nativeLoadPending.current = false;
       if (!el || el !== act.current || trackId !== S.current.cur) return;
       const position = Number.isFinite(status.position) ? status.position : el.currentTime;
       setTime([position, status.duration || el.duration || 0]);
@@ -418,7 +455,6 @@ export default function App() {
     const current = act.current;
     if (!current || (current === target && position === undefined)) return;
     const t = S.current.queue.find(x => x.id === S.current.cur);
-    // currentSrc can still refer to the previous resource during a load.
     const source = t && (t.url ?? urls.current.get(t.id));
     if (!source || !t) return;
     const at = position ?? current.currentTime;
@@ -668,10 +704,26 @@ export default function App() {
       return;
     }
     const i = q.findIndex(x => x.id === c);
+    if (i < 0) {
+      if (ended && r === 'off') return;
+      void open(q[0].id, true);
+      return;
+    }
+    if (q.length === 1) {
+      if (ended && r === 'off') return;
+      if (isAndroidApp && nativeHandoff.current) {
+        void nativeMediaPlayback.seekTo({ position: 0 }).then(() => nativeMediaPlayback.play())
+          .catch(() => setStatus('Не удалось повторить текущий нативный трек.'));
+      } else if (act.current) {
+        act.current.currentTime = 0;
+        start();
+      }
+      return;
+    }
     let n = i + dir;
-    if (s && q.length > 1) n = (i + 1 + Math.floor(Math.random() * (q.length - 1))) % q.length;
+    if (s) n = (i + 1 + Math.floor(Math.random() * (q.length - 1))) % q.length;
     else if (ended && r === 'off' && n >= q.length) return;
-    open(q[(n + q.length) % q.length].id, true);
+    void open(q[(n + q.length) % q.length].id, true);
   }
 
   async function add(files: FileList | null) {
@@ -681,7 +733,6 @@ export default function App() {
       urls.current.set(t.id, URL.createObjectURL(f));
       try {
         await putFile(t.id, f);
-        if (isAndroidApp) void cacheNativeFile(t.id, t.name).catch(() => {});
       } catch {
         setStatus(`«${f.name}» не поместится в память: пропадёт после перезахода.`);
       }
@@ -724,33 +775,22 @@ export default function App() {
     delCover(id).catch(() => setStatus('Не удалось удалить обложку из хранилища.'));
     setQueue(items => items.filter(x => x.id !== id));
     setLibrary(items => items.filter(x => x.id !== id));
+    setFavs(items => items.filter(x => x !== id));
+    setRecent(items => items.filter(x => x !== id));
+    setOrder(items => {
+      const next = items.filter(x => x !== id);
+      S.current.order = next;
+      save('order', next);
+      return next;
+    });
+    setTrackMeta(prev => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     setPlaylists(items => items.map(p => ({ ...p, trackIds: p.trackIds.filter(trackId => trackId !== id) })));
-  }
-
-  async function clearQueue() {
-    const ids = queue.map(t => t.id);
-    if (cur && ids.includes(cur)) {
-      stopNativePlayback();
-      token.current++;
-      positionReady.current = false;
-      const el = act.current;
-      if (el) {
-        el.onloadedmetadata = null;
-        el.pause();
-        el.removeAttribute('src');
-        el.load();
-      }
-      setCur('');
-      setPlaying(false);
-    }
-    urls.current.forEach(url => URL.revokeObjectURL(url));
-    urls.current.clear();
-    setQueue([]);
-    if (ids.length) {
-      delFiles(ids).catch(() => setStatus('Не удалось удалить файлы из хранилища.'));
-      setLibrary(items => items.filter(t => !ids.includes(t.id)));
-      setPlaylists(items => items.map(p => ({ ...p, trackIds: p.trackIds.filter(id => !ids.includes(id)) })));
-    }
+    setMenuTrackId(prev => (prev === id ? null : prev));
   }
 
   function selectPlaylist(id: string) {
@@ -805,7 +845,7 @@ export default function App() {
     setPlaylists(items => items.map(p => {
       if (p.id !== playlistId) return p;
       const trackIds = included
-        ? [...p.trackIds, trackId]
+        ? (p.trackIds.includes(trackId) ? p.trackIds : [...p.trackIds, trackId])
         : p.trackIds.filter(id => id !== trackId);
       return { ...p, trackIds };
     }));
@@ -832,44 +872,24 @@ export default function App() {
     }
   }
 
-  function selectAudioTrack(index: number) {
-    const tracks = tracksFor(v.current);
-    if (!tracks || index < 0 || index >= tracks.length) return;
-    for (let i = 0; i < tracks.length; i++) tracks[i].enabled = i === index;
-    setSelectedAudioTrack(String(index));
-  }
-
-  async function toggleFullscreen() {
-    const video = v.current;
-    if (!video) return;
-    try {
-      if (document.fullscreenElement) {
-        if (document.exitFullscreen) await document.exitFullscreen();
-      } else if (video.requestFullscreen) {
-        await video.requestFullscreen();
-      } else {
-        setStatus('Полный экран недоступен в этом браузере.');
-      }
-    } catch {
-      setStatus('Не удалось переключить полноэкранный режим.');
-    }
-  }
-
   useEffect(() => {
     const els = [a.current!, d.current!, v.current!];
-    const unsubscribeAudioContext = () => {};
     const on = (e: Event) => {
       const el = e.target as HTMLMediaElement;
       if (el !== act.current) return;
       if (e.type === 'ended') {
         recordPause('ended', el);
         step(1, true);
-      }
-      else if (e.type === 'error') {
+      } else if (e.type === 'error') {
         recordPause('error media element', el);
         if (el === a.current && el.crossOrigin) { setDirect(true); S.current.direct = true; open(S.current.cur, true); }
         else setStatus('Этот файл или поток не воспроизводится на устройстве.');
       } else if (e.type === 'timeupdate') {
+        const guard = seekGuard.current;
+        if (guard && Date.now() < guard.until) {
+          if (Math.abs(el.currentTime - guard.target) > 1.5) return;
+          seekGuard.current = null;
+        }
         setTime([el.currentTime, el.duration || 0]);
         if (positionReady.current) save('time', el.currentTime);
         if (el.duration > 0 && isFinite(el.duration)) try { navigator.mediaSession?.setPositionState({ duration: el.duration, position: Math.min(el.currentTime, el.duration), playbackRate: el.playbackRate }); } catch { /* не поддерживается */ }
@@ -940,7 +960,6 @@ export default function App() {
           recordPause(`visibilitychange: ${mediaName(active)} -> direct audio`, active);
           switchMedia(d.current!, true);
         }
-        
         return;
       }
       backgroundPauseRetry.current = false;
@@ -959,22 +978,24 @@ export default function App() {
         switchMedia(v.current!, playIntent.current || !active.paused);
       }
       if (isAndroidApp && act.current?.paused && playIntent.current) start();
-      
     };
     const bye = (e: PageTransitionEvent) => { if (!e.persisted) urls.current.forEach(url => URL.revokeObjectURL(url)); };
     document.addEventListener('visibilitychange', wake); window.addEventListener('pagehide', bye);
-    const actions: [MediaSessionAction, MediaSessionActionHandler][] = [['play', () => playFromControl('MediaSession')], ['pause', () => pauseByUser('MediaSession')], ['nexttrack', () => step(1)], ['previoustrack', () => step(-1)], ['seekto', x => {
-      if (x.seekTime == null) return;
-      if (isAndroidApp && nativeHandoff.current) void nativeMediaPlayback.seekTo({ position: x.seekTime }).catch(() => setStatus('Не удалось перемотать нативный трек.'));
-      else if (act.current) act.current.currentTime = x.seekTime;
-    }]];
+    const actions: [MediaSessionAction, MediaSessionActionHandler][] = [
+      ['play', () => playFromControl('MediaSession')],
+      ['pause', () => pauseByUser('MediaSession')],
+      ['nexttrack', () => step(1)],
+      ['previoustrack', () => step(-1)],
+      ['seekto', x => {
+        if (x.seekTime != null && Number.isFinite(x.seekTime)) commitSeek(x.seekTime);
+      }],
+    ];
     actions.forEach(([k, f]) => { try { navigator.mediaSession?.setActionHandler(k, f); } catch { /* пропускаем */ } });
-    if (S.current.cur) open(S.current.cur, false, load('time', 0));
+    if (S.current.cur) void open(S.current.cur, false, load('time', 0));
     return () => {
       els.forEach(el => types.forEach(t => el.removeEventListener(t, on)));
       document.removeEventListener('visibilitychange', wake);
       window.removeEventListener('pagehide', bye);
-      unsubscribeAudioContext();
       actions.forEach(([action]) => { try { navigator.mediaSession?.setActionHandler(action, null); } catch { /* пропускаем */ } });
     };
   }, []);
@@ -1017,7 +1038,7 @@ export default function App() {
         return;
       }
       if (action === 'seekto') {
-        if (active && position != null) active.currentTime = position;
+        if (position != null && Number.isFinite(position)) commitSeek(position);
         return;
       }
       pendingNotificationControl.current = action;
@@ -1044,8 +1065,17 @@ export default function App() {
       setPlaying(event.isPlaying);
       playIntent.current = event.isPlaying;
       if (navigator.mediaSession) navigator.mediaSession.playbackState = event.isPlaying ? 'playing' : 'paused';
-      setTime([event.position, event.duration]);
-      save('time', event.position);
+      const guard = seekGuard.current;
+      if (guard && Date.now() < guard.until) {
+        if (Math.abs(event.position - guard.target) <= 1.5) {
+          seekGuard.current = null;
+          setTime([event.position, event.duration]);
+          save('time', event.position);
+        }
+      } else {
+        setTime([event.position, event.duration]);
+        save('time', event.position);
+      }
       if (event.duration > 0) {
         try {
           navigator.mediaSession?.setPositionState({
@@ -1054,6 +1084,9 @@ export default function App() {
             playbackRate: 1,
           });
         } catch { /* not supported */ }
+      }
+      if (event.isPlaying || event.duration > 0) {
+        setStatus(prev => (prev.startsWith('Готовлю звук') ? '' : prev));
       }
       if (event.error) setStatus(`Нативный MediaPlayer: ${event.error}`);
     }).then(handle => {
@@ -1146,141 +1179,841 @@ export default function App() {
     return () => { clearInterval(id); if (act.current) act.current.volume = S.current.volume; };
   }, [sleep]);
 
-  const reload = () => { const el = act.current; if (el && S.current.cur) open(S.current.cur, !el.paused, el.currentTime); };
   const track = queue.find(x => x.id === cur);
   const selectedPlaylist = playlists.find(p => p.id === activePlaylist);
-  const clock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
-  async function addSubs(f?: File) {
-    if (!f) return;
-    let text = await f.text();
-    if (/\.srt$/i.test(f.name)) text = 'WEBVTT\n\n' + text.replace(/\r/g, '').replace(/(\d\d:\d\d:\d\d),(\d{3})/g, '$1.$2');
-    setSubs(URL.createObjectURL(new Blob([text], { type: 'text/vtt' })));
-  }
+  const clock = (s: number) => (!Number.isFinite(s) || s < 0)
+    ? '0:00'
+    : `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
   const [query, setQuery] = useState('');
   const [view, setView] = useState<'all' | 'fav' | 'recent'>('all');
-  const [tab, setTab] = useState<'audio' | 'video'>('audio');
+  const [tab, setTab] = useState<SectionTab>('audio');
+  const [selectedGroup, setSelectedGroup] = useState('');
   const [favs, setFavs] = useState<string[]>(() => load('favs', []));
   const [recent, setRecent] = useState<string[]>(() => load('recent', []));
+  const [trackMeta, setTrackMeta] = useState<Record<string, TrackMeta>>(() => load('trackMeta', {}));
   const [full, setFull] = useState(false);
-  useEffect(() => { save('favs', favs); }, [favs]);
-  useEffect(() => { if (cur) setRecent(r => { const n = [cur, ...r.filter(x => x !== cur)].slice(0, 30); save('recent', n); return n; }); }, [cur]);
-  const base = view === 'recent' ? recent.flatMap(id => queue.filter(t => t.id === id)) : view === 'fav' ? queue.filter(t => favs.includes(t.id)) : queue;
-  const list = base.filter(t => t.video === (tab === 'video') && t.name.toLowerCase().includes(query.trim().toLowerCase()));
-  const toggle = () => playing ? pauseByUser('кнопка UI') : nativeHandoff.current ? playFromControl('MediaSession') : act.current ? start() : queue.length ? void open(cur || queue[0].id, true) : undefined;
-  const section = view === 'all' ? [] : base.map(t => t.id);
-  const colors = ['#9a7440', '#b0446c', '#6b7048', '#4f9a68', '#4a5aa8'];
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [menuTrackId, setMenuTrackId] = useState<string | null>(null);
 
-  return <main className="mx-auto max-w-xl space-y-3 p-4 pb-28">
-    <audio ref={a} /><audio ref={d} />
-    <video ref={v} playsInline className="hidden" />
-    <input type="search" aria-label="Поиск" placeholder="Поиск треков" value={query} onChange={e => setQuery(e.target.value)} className="w-full rounded-full bg-neutral-100 px-5 py-3" />
-    <div className="grid grid-cols-3 gap-3 text-white">
-      <button className="!h-20 !bg-rose-800" aria-pressed={view === 'fav'} onClick={() => setView(view === 'fav' ? 'all' : 'fav')}>♥<br />Избранные</button>
-      <button className="!h-20 !bg-cyan-800" onClick={() => playlistDlg.current?.showModal()}>☰<br />Плейлисты</button>
-      <button className="!h-20 !bg-indigo-800" aria-pressed={view === 'recent'} onClick={() => setView(view === 'recent' ? 'all' : 'recent')}>◷<br />Недавние</button>
-    </div>
-    <div className="flex gap-2">
-      <button className={tab === 'audio' ? 'on' : ''} onClick={() => setTab('audio')}>Треки</button>
-      <button className={tab === 'video' ? 'on' : ''} onClick={() => setTab('video')}>Видео</button>
-      <label className="btn ml-auto flex items-center">＋ Файлы<input hidden multiple type="file" accept="audio/*,video/*,.flac,.m4a,.mkv" onChange={e => { void add(e.target.files); e.target.value = ''; }} /></label>
-      <button onClick={() => linkDlg.current?.showModal()}>Ссылка</button>
-    </div>
-    {(view !== 'all' || activePlaylist) && <p className="text-sm text-neutral-500">{view === 'fav' ? 'Избранные' : view === 'recent' ? 'Недавние' : selectedPlaylist?.name}</p>}
-    <button disabled={!list.length} onClick={() => { setShuffle(true); S.current.shuffle = true; playFrom(section, list[Math.floor(Math.random() * list.length)].id); }}>▶ В случайном порядке</button>
-    {status && !full && <p role="status" className="text-amber-700">{status}</p>}
-    <ul>{list.map(t => <li key={t.id} onClick={() => playFrom(section, t.id)} className="flex cursor-pointer items-center gap-3 py-2">
-      <span aria-hidden="true" className="grid h-12 w-12 shrink-0 place-items-center rounded-lg text-xl font-bold text-white/80" style={{ background: colors[t.name.charCodeAt(0) % 5] }}>{t.name[0]?.toUpperCase()}</span>
-      <span className={`min-w-0 flex-1 truncate ${t.id === cur ? 'font-bold text-indigo-700' : ''}`}>{t.name}</span>
-      <button className="!bg-transparent" aria-label="В избранное" aria-pressed={favs.includes(t.id)} onClick={e => { e.stopPropagation(); setFavs(f => f.includes(t.id) ? f.filter(x => x !== t.id) : [...f, t.id]); }}>{favs.includes(t.id) ? '♥' : '♡'}</button>
-      <button className="!bg-transparent" aria-label={`Удалить ${t.name}`} onClick={e => { e.stopPropagation(); remove(t.id); }}>✕</button>
-    </li>)}</ul>
-    {!list.length && <p className="text-neutral-500">Здесь пока пусто.</p>}
-    {track && <div className="fixed inset-x-0 bottom-0 mx-auto max-w-xl space-y-2 rounded-t-2xl bg-violet-100 p-3" style={{ paddingBottom: 'calc(12px + env(safe-area-inset-bottom, 0px))' }}>
-      <div className="flex items-center gap-2">
-        <button className="min-w-0 flex-1 truncate !bg-transparent text-left" aria-expanded={full} onClick={() => setFull(!full)}>{coverUrl && <img src={coverUrl} alt="" className="mr-2 inline h-9 w-9 rounded-full object-cover" />}{track.name}</button>
-        {!full && <><button aria-label="Играть или пауза" onClick={toggle}>{playing ? '⏸' : '▶'}</button><button aria-label="Дальше" onClick={() => step(1)}>⏭</button></>}
+  useEffect(() => { save('favs', favs); }, [favs]);
+  useEffect(() => { save('trackMeta', trackMeta); }, [trackMeta]);
+  useEffect(() => { if (cur) setRecent(r => { const n = [cur, ...r.filter(x => x !== cur)].slice(0, 30); save('recent', n); return n; }); }, [cur]);
+
+  const getArtist = (t: Track) => trackMeta[t.id]?.artist?.trim() || 'Неизвестный исполнитель';
+  const getAlbum = (t: Track) => trackMeta[t.id]?.album?.trim() || 'Неизвестный альбом';
+  const updateTrackMeta = (id: string, field: 'artist' | 'album', value: string) => {
+    setTrackMeta(prev => ({ ...prev, [id]: { ...prev[id], [field]: value } }));
+  };
+  function renameTrack(id: string, name: string) {
+    setLibrary(items => items.map(t => (t.id === id ? { ...t, name } : t)));
+    setQueue(items => items.map(t => (t.id === id ? { ...t, name } : t)));
+  }
+  const toggleFav = (id: string) => setFavs(f => f.includes(id) ? f.filter(x => x !== id) : [...f, id]);
+
+  const normalizedQuery = query.trim().toLowerCase();
+  const matchesQuery = (t: Track) =>
+    !normalizedQuery ||
+    t.name.toLowerCase().includes(normalizedQuery) ||
+    getArtist(t).toLowerCase().includes(normalizedQuery) ||
+    getAlbum(t).toLowerCase().includes(normalizedQuery);
+
+  const base = view === 'recent'
+    ? recent.flatMap(id => queue.filter(t => t.id === id))
+    : view === 'fav'
+      ? queue.filter(t => favs.includes(t.id))
+      : queue;
+
+  const isGroupTab = tab === 'artists' || tab === 'albums';
+  const groupKey = (t: Track) => (tab === 'artists' ? getArtist(t) : getAlbum(t));
+  const groupMap = new Map<string, Track[]>();
+  if (isGroupTab) {
+    for (const t of base) {
+      const key = groupKey(t);
+      const arr = groupMap.get(key);
+      if (arr) arr.push(t);
+      else groupMap.set(key, [t]);
+    }
+  }
+  const groupedItems = Array.from(groupMap.entries())
+    .map(([name, tracks]) => ({ name, tracks }))
+    .filter(g => !normalizedQuery || g.name.toLowerCase().includes(normalizedQuery) || g.tracks.some(matchesQuery))
+    .sort((x, y) => x.name.localeCompare(y.name, 'ru', { numeric: true }));
+
+  const list = isGroupTab
+    ? selectedGroup
+      ? (groupMap.get(selectedGroup) ?? []).filter(matchesQuery)
+      : []
+    : base.filter(t => t.video === (tab === 'video') && matchesQuery(t));
+
+  const sectionIds = list.map(t => t.id);
+  const toggle = () => playing ? pauseByUser('кнопка UI') : nativeHandoff.current ? playFromControl('MediaSession') : act.current ? start() : queue.length ? void open(cur || queue[0].id, true) : undefined;
+  const colors = ['#9a7440', '#b0446c', '#6b7048', '#4f9a68', '#4a5aa8'];
+  const menuTrack = menuTrackId ? (library.find(t => t.id === menuTrackId) ?? queue.find(t => t.id === menuTrackId) ?? null) : null;
+  const activeTabLabel = tab === 'audio' ? 'Треки' : tab === 'video' ? 'Видео' : tab === 'artists' ? 'Исполнители' : 'Альбомы';
+  const viewLabel = view === 'fav' ? 'Избранные' : view === 'recent' ? 'Недавние' : selectedPlaylist?.name ?? '';
+  const scopeLabel = [viewLabel, isGroupTab && selectedGroup ? selectedGroup : activeTabLabel].filter(Boolean).join(' · ');
+
+  // Keep reference to helpers not rendered directly to satisfy strict checks
+  void setSubs;
+  void delFiles;
+
+  return (
+    <main
+      className="mx-auto min-h-screen max-w-xl space-y-3 bg-[#0f1f24] px-4 pt-4 text-[#e8f0ee]"
+      style={{ paddingBottom: track ? 'calc(112px + env(safe-area-inset-bottom, 0px))' : 'calc(96px + env(safe-area-inset-bottom, 0px))' }}
+    >
+      <audio ref={a} />
+      <audio ref={d} />
+      <video ref={v} playsInline className="hidden" />
+
+      <input
+        type="search"
+        aria-label="Поиск"
+        placeholder="Поиск треков"
+        value={query}
+        onChange={e => setQuery(e.target.value)}
+        className="w-full rounded-full bg-[#1d353c] px-5 py-3 text-sm text-[#e8f0ee] placeholder:text-white/45"
+      />
+
+      {/* Три карточки быстрого доступа */}
+      <div className="grid grid-cols-3 gap-2 text-white">
+        <button
+          type="button"
+          className={`flex !h-20 w-full min-w-0 flex-col items-center justify-center gap-1.5 overflow-hidden !rounded-2xl !bg-rose-800 !px-1.5 !py-2 text-center !text-white ${view === 'fav' ? 'ring-2 ring-[#e3b65c]' : ''}`}
+          aria-pressed={view === 'fav'}
+          onClick={() => { setView(view === 'fav' ? 'all' : 'fav'); setSelectedGroup(''); }}
+        >
+          <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" className="!h-6 !w-6 shrink-0" fill="currentColor">
+            <path d="M12 21s-7-4.6-9.3-8.7C1 9.1 2.7 5 6.8 5c2.2 0 3.7 1.2 5.2 3 1.5-1.8 3-3 5.2-3 4.1 0 5.8 4.1 4.1 7.3C19 16.4 12 21 12 21Z" />
+          </svg>
+          <span className="block w-full truncate text-center text-[12px] font-semibold leading-tight">Избранные</span>
+        </button>
+
+        <button
+          type="button"
+          className="flex !h-20 w-full min-w-0 flex-col items-center justify-center gap-1.5 overflow-hidden !rounded-2xl !bg-cyan-800 !px-1.5 !py-2 text-center !text-white"
+          onClick={() => playlistDlg.current?.showModal()}
+        >
+          <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" className="!h-6 !w-6 shrink-0" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M4 6h16M4 12h16M4 18h10" />
+          </svg>
+          <span className="block w-full truncate text-center text-[12px] font-semibold leading-tight">Плейлисты</span>
+        </button>
+
+        <button
+          type="button"
+          className={`flex !h-20 w-full min-w-0 flex-col items-center justify-center gap-1.5 overflow-hidden !rounded-2xl !bg-indigo-800 !px-1.5 !py-2 text-center !text-white ${view === 'recent' ? 'ring-2 ring-[#e3b65c]' : ''}`}
+          aria-pressed={view === 'recent'}
+          onClick={() => { setView(view === 'recent' ? 'all' : 'recent'); setSelectedGroup(''); }}
+        >
+          <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" className="!h-6 !w-6 shrink-0" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 7v5l3 2" />
+          </svg>
+          <span className="block w-full truncate text-center text-[12px] font-semibold leading-tight">Недавние</span>
+        </button>
       </div>
-      {full && <>
-    {status && <p role="status" className="text-amber-300">{status}</p>}
-    <input type="range" aria-label="Позиция" className="w-full" max={time[1] || 0} value={time[0]} onChange={e => {
-      const position = +e.target.value;
-      if (isAndroidApp && nativeHandoff.current) {
-        void nativeMediaPlayback.seekTo({ position }).catch(() => setStatus('Не удалось перемотать нативный трек.'));
-      } else if (act.current) act.current.currentTime = position;
-    }} />
-    <p className="text-sm">{clock(time[0])} / {isFinite(time[1]) ? clock(time[1]) : 'эфир'}</p>
-    <div className="flex flex-wrap gap-2">
-      <button aria-label="Назад" onClick={() => step(-1)}>⏮</button>
-      <button className="on" aria-label="Играть или пауза" onClick={toggle}>{playing ? '⏸' : '▶'}</button>
-      <button aria-label="Дальше" onClick={() => step(1)}>⏭</button>
-      <button className={shuffle ? 'on' : ''} aria-label="Вперемешку" aria-pressed={shuffle} onClick={() => setShuffle(!shuffle)}>
-        <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="m18 14 4 4-4 4" /><path d="M2 18h2.5a6 6 0 0 0 4.2-1.7L17.3 7.7A6 6 0 0 1 21.5 6H22" />
-          <path d="m18 2 4 4-4 4" /><path d="M2 6h2.5a6 6 0 0 1 4.2 1.7l1.5 1.5m4 4 1.1 1.1a6 6 0 0 0 4.2 1.7H22" />
-        </svg>
-      </button>
-      <button className={repeat !== 'off' ? 'on' : ''} aria-label={repeat === 'one' ? 'Повтор одного трека' : repeat === 'all' ? 'Повтор плейлиста' : 'Повтор выключен'} aria-pressed={repeat !== 'off'} onClick={() => setRepeat(repeat === 'off' ? 'all' : repeat === 'all' ? 'one' : 'off')}>
-        <svg aria-hidden="true" viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="m17 2 4 4-4 4" /><path d="M3 11V9a3 3 0 0 1 3-3h15" />
-          <path d="m7 22-4-4 4-4" /><path d="M21 13v2a3 3 0 0 1-3 3H3" />
-          {repeat === 'one' && <text x="10" y="15" fill="currentColor" stroke="none" fontSize="8" fontWeight="bold">1</text>}
-        </svg>
-      </button>
-      <select value={sleep} onChange={e => setSleep(+e.target.value)}>{[0, 10, 20, 30, 60].map(m => <option key={m} value={m}>{m ? `Сон: ${m} мин` : 'Таймер сна'}</option>)}</select>
-    </div>
-    <label className="block">Громкость<input type="range" className="w-full" max={1} step={0.01} value={volume} onChange={e => setVolume(+e.target.value)} /></label>
-      </>}
-    </div>}
-    <dialog ref={linkDlg}><form method="dialog" className="space-y-2" onSubmit={e => {
-      e.preventDefault();
-      const form = e.currentTarget;
-      const url = new FormData(form).get('url');
-      if (typeof url !== 'string') return;
-      const item: Track = { id: crypto.randomUUID(), name: url, url, video: /\.(mp4|webm|mkv)(\?|$)/i.test(url) };
-      setLibrary(items => [...items, item]);
-      setQueue(items => [...items, item]);
-      if (S.current.activePlaylist) setPlaylists(items => items.map(p => p.id === S.current.activePlaylist ? { ...p, trackIds: [...p.trackIds, item.id] } : p));
-      form.reset();
-      linkDlg.current?.close();
-    }}>
-      <label>Адрес потока<input name="url" type="url" required /></label>
-      <div className="flex gap-2"><button className="on">Добавить</button><button type="button" onClick={() => linkDlg.current?.close()}>Отмена</button></div>
-    </form></dialog>
-    <dialog ref={playlistDlg} className="max-h-[85vh] max-w-lg overflow-auto">
-      <div className="space-y-3">
-        <h2 className="text-lg font-semibold">Плейлисты</h2>
-        <form className="flex gap-2" onSubmit={e => {
-          e.preventDefault();
-          const form = e.currentTarget;
-          const name = new FormData(form).get('playlistName');
-          if (typeof name === 'string') createPlaylist(name);
-          form.reset();
-        }}>
-          <label className="flex-1">Новый плейлист<input name="playlistName" type="text" maxLength={80} required /></label>
-          <button className="on self-end">Создать</button>
-        </form>
-        <label className="block">Редактировать
-          <select value={activePlaylist} onChange={e => selectPlaylist(e.target.value)}>
-            <option value="">Выберите плейлист</option>
-            {playlists.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </select>
-        </label>
-        {selectedPlaylist && <button onClick={() => deletePlaylist(selectedPlaylist.id)}>Удалить плейлист «{selectedPlaylist.name}»</button>}
-        {library.length > 0 ? <ul className="max-h-64 space-y-2 overflow-auto">
-          {library.map(t => <li key={t.id} className="flex flex-wrap items-center gap-2 border-b border-white/10 py-2">
-            {selectedPlaylist
-              ? <label className="flex min-w-0 flex-1 items-center gap-2">
-                <input type="checkbox" checked={selectedPlaylist.trackIds.includes(t.id)} onChange={e => togglePlaylistTrack(selectedPlaylist.id, t.id, e.target.checked)} />
-                <span className="truncate">{t.name}</span>
+
+      {/* Разделы: Треки, Видео, Исполнители, Альбомы */}
+      <div className="flex items-center gap-2 overflow-x-auto pb-1">
+        {([
+          ['audio', 'Треки'],
+          ['video', 'Видео'],
+          ['artists', 'Исполнители'],
+          ['albums', 'Альбомы'],
+        ] as const).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => { setTab(key); setSelectedGroup(''); }}
+            className={`!h-9 shrink-0 whitespace-nowrap !rounded-full !px-3.5 !py-0 !text-[13px] font-semibold ${
+              tab === key ? '!bg-[#e3b65c] !text-[#0f1f24]' : '!bg-[#1d353c] !text-white/80'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {(view !== 'all' || activePlaylist) && (
+        <p className="text-sm text-white/60">
+          {view === 'fav' ? 'Избранные' : view === 'recent' ? 'Недавние' : selectedPlaylist?.name}
+        </p>
+      )}
+
+      {isGroupTab && selectedGroup && (
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSelectedGroup('')}
+            className="!h-8 shrink-0 !rounded-lg !bg-[#1d353c] !px-2.5 !py-0 !text-xs font-medium !text-white/85"
+          >
+            ← {activeTabLabel}
+          </button>
+          <span className="min-w-0 flex-1 truncate text-sm font-semibold">{selectedGroup}</span>
+        </div>
+      )}
+
+      {/* Список групп для Исполнителей / Альбомов */}
+      {isGroupTab && !selectedGroup ? (
+        groupedItems.length > 0 ? (
+          <ul className="space-y-1.5">
+            {groupedItems.map(g => (
+              <li
+                key={g.name}
+                onClick={() => setSelectedGroup(g.name)}
+                className="flex cursor-pointer items-center gap-3 rounded-2xl bg-[#1d353c]/70 px-3 py-2.5 active:bg-[#1d353c]"
+              >
+                <span
+                  aria-hidden="true"
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-white/85"
+                  style={{ background: colors[g.name.charCodeAt(0) % colors.length] }}
+                >
+                  {tab === 'artists' ? (
+                    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" className="!h-5 !w-5 shrink-0" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <circle cx="12" cy="8" r="4" />
+                      <path d="M5 20a7 7 0 0 1 14 0" />
+                    </svg>
+                  ) : (
+                    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" className="!h-5 !w-5 shrink-0" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <circle cx="12" cy="12" r="9" />
+                      <circle cx="12" cy="12" r="2.5" />
+                    </svg>
+                  )}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-semibold text-[#e8f0ee]">{g.name}</p>
+                  <p className="text-xs text-white/50">Треков: {g.tracks.length}</p>
+                </div>
+                <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" className="!h-5 !w-5 shrink-0 text-white/45" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="m9 6 6 6-6 6" />
+                </svg>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-white/50">Здесь пока пусто.</p>
+        )
+      ) : (
+        <>
+          <button
+            type="button"
+            disabled={!list.length}
+            onClick={() => {
+              setShuffle(true);
+              S.current.shuffle = true;
+              playFrom(sectionIds, list[Math.floor(Math.random() * list.length)].id);
+            }}
+            className="inline-flex !h-10 max-w-full items-center gap-2 !rounded-full !bg-[#1d353c] !px-4 !py-0 !text-sm font-medium !text-[#e8f0ee] disabled:opacity-40"
+          >
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" className="!h-4 !w-4 shrink-0" fill="currentColor">
+              <path d="M6 4l15 8-15 8V4z" />
+            </svg>
+            <span className="truncate">В случайном порядке</span>
+          </button>
+
+          {status && !full && <p role="status" className="text-sm text-amber-300">{status}</p>}
+
+          <ul className="space-y-1">
+            {list.map(t => (
+              <li
+                key={t.id}
+                onClick={() => playFrom(sectionIds, t.id)}
+                className={`flex cursor-pointer items-center gap-3 rounded-2xl px-2 py-2 ${t.id === cur ? 'bg-[#1d353c]' : ''}`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="grid h-12 w-12 shrink-0 place-items-center rounded-lg text-lg font-bold text-white/85"
+                  style={{ background: colors[t.name.charCodeAt(0) % colors.length] }}
+                >
+                  {t.name[0]?.toUpperCase()}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className={`truncate text-sm font-medium ${t.id === cur ? 'text-[#e3b65c]' : 'text-[#e8f0ee]'}`}>{t.name}</p>
+                  <p className="flex items-center gap-1.5 truncate text-xs text-white/50">
+                    <span className="truncate">{t.url ? 'Поток' : t.video ? 'Видео' : getArtist(t)}</span>
+                    {favs.includes(t.id) && (
+                      <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" className="!h-3 !w-3 shrink-0 text-rose-400" fill="currentColor">
+                        <path d="M12 21s-7-4.6-9.3-8.7C1 9.1 2.7 5 6.8 5c2.2 0 3.7 1.2 5.2 3 1.5-1.8 3-3 5.2-3 4.1 0 5.8 4.1 4.1 7.3C19 16.4 12 21 12 21Z" />
+                      </svg>
+                    )}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  aria-label={`Прочее для ${t.name}`}
+                  onClick={e => { e.stopPropagation(); setMenuTrackId(t.id); }}
+                  className="flex !h-10 !w-10 shrink-0 items-center justify-center !rounded-full !bg-transparent !p-0 !text-white/65 active:!bg-white/10"
+                >
+                  <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" className="!h-5 !w-5 shrink-0" fill="currentColor">
+                    <circle cx="12" cy="5" r="1.9" />
+                    <circle cx="12" cy="12" r="1.9" />
+                    <circle cx="12" cy="19" r="1.9" />
+                  </svg>
+                </button>
+              </li>
+            ))}
+          </ul>
+
+          {!list.length && <p className="text-white/50">Здесь пока пусто.</p>}
+        </>
+      )}
+
+      {/* Всплывающее меню для круглой кнопки + */}
+      {addMenuOpen && !full && !menuTrack && (
+        <>
+          <div className="fixed inset-0 z-[35]" onClick={() => setAddMenuOpen(false)} />
+          <div
+            className="fixed right-4 z-[45] flex flex-col items-end gap-2"
+            style={{ bottom: track ? 'calc(80px + env(safe-area-inset-bottom, 0px))' : 'calc(88px + env(safe-area-inset-bottom, 0px))' }}
+          >
+            <label className="inline-flex !h-11 cursor-pointer items-center gap-2 rounded-full border border-white/10 bg-[#1d353c] px-4 text-sm font-medium text-[#e8f0ee] shadow-xl">
+              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" className="!h-[18px] !w-[18px] shrink-0" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+              </svg>
+              <span>Файлы</span>
+              <input
+                hidden
+                multiple
+                type="file"
+                accept="audio/*,video/*,.flac,.m4a,.mkv"
+                onChange={e => {
+                  void add(e.target.files);
+                  e.target.value = '';
+                  setAddMenuOpen(false);
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              onClick={() => { setAddMenuOpen(false); linkDlg.current?.showModal(); }}
+              className="inline-flex !h-11 items-center gap-2 !rounded-full border border-white/10 !bg-[#1d353c] !px-4 !py-0 !text-sm font-medium !text-[#e8f0ee] shadow-xl"
+            >
+              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" className="!h-[18px] !w-[18px] shrink-0" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M10 13a5 5 0 0 0 7.07 0l2.83-2.83a5 5 0 0 0-7.07-7.07L11 4.93" />
+                <path d="M14 11a5 5 0 0 0-7.07 0L4.1 13.83a5 5 0 0 0 7.07 7.07L13 19.07" />
+              </svg>
+              <span>Ссылка</span>
+            </button>
+          </div>
+        </>
+      )}
+
+      {/* Нижняя панель: мини-плеер слева + круглая кнопка + справа (не перекрывает ⋮ в списке) */}
+      {track && !full && (
+        <div
+          className="fixed inset-x-0 bottom-0 z-40 mx-auto flex max-w-xl items-center gap-2 px-3 pt-2"
+          style={{ paddingBottom: 'calc(12px + env(safe-area-inset-bottom, 0px))' }}
+        >
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => setFull(true)}
+            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setFull(true); } }}
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-full border border-white/10 bg-[#1d353c] p-1.5 pr-2 text-[#e8f0ee] shadow-2xl"
+          >
+            {coverUrl ? (
+              <img src={coverUrl} alt="" className="h-10 w-10 shrink-0 rounded-full object-cover" />
+            ) : (
+              <span
+                aria-hidden="true"
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-sm font-bold text-white/85"
+                style={{ background: colors[track.name.charCodeAt(0) % colors.length] }}
+              >
+                {track.name[0]?.toUpperCase()}
+              </span>
+            )}
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-semibold">{track.name}</p>
+              <p className="truncate text-[11px] text-white/55">
+                {clock(time[0])} / {isFinite(time[1]) ? clock(time[1]) : 'эфир'}
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label="Играть или пауза"
+              onClick={e => { e.stopPropagation(); toggle(); }}
+              className="flex !h-9 !w-9 shrink-0 items-center justify-center !rounded-full !bg-[#e3b65c] !p-0 !text-[#0f1f24]"
+            >
+              {playing ? (
+                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" className="!h-[18px] !w-[18px] shrink-0" fill="currentColor">
+                  <rect x="6" y="4" width="4.5" height="16" rx="1" />
+                  <rect x="13.5" y="4" width="4.5" height="16" rx="1" />
+                </svg>
+              ) : (
+                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" className="!h-[18px] !w-[18px] shrink-0 translate-x-[1px]" fill="currentColor">
+                  <path d="M6 4l15 8-15 8V4z" />
+                </svg>
+              )}
+            </button>
+            <button
+              type="button"
+              aria-label="Дальше"
+              onClick={e => { e.stopPropagation(); step(1); }}
+              className="flex !h-9 !w-9 shrink-0 items-center justify-center !rounded-full !bg-transparent !p-0 !text-white/85"
+            >
+              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" className="!h-[18px] !w-[18px] shrink-0" fill="currentColor">
+                <path d="M5 4l10 8-10 8V4zM17 4h2.5v16H17V4z" />
+              </svg>
+            </button>
+          </div>
+
+          {!menuTrack && (
+            <button
+              type="button"
+              aria-label={addMenuOpen ? 'Закрыть меню добавления' : 'Добавить'}
+              aria-expanded={addMenuOpen}
+              onClick={() => setAddMenuOpen(o => !o)}
+              className="flex !h-14 !w-14 shrink-0 items-center justify-center !rounded-full !bg-[#e3b65c] !p-0 !text-[#0f1f24] shadow-2xl"
+            >
+              <svg
+                aria-hidden="true"
+                width="28"
+                height="28"
+                viewBox="0 0 24 24"
+                className={`!h-7 !w-7 shrink-0 transition-transform ${addMenuOpen ? 'rotate-45' : ''}`}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+              >
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Круглая кнопка + в правом нижнем углу, когда мини-плеер закрыт */}
+      {!track && !full && !menuTrack && (
+        <button
+          type="button"
+          aria-label={addMenuOpen ? 'Закрыть меню добавления' : 'Добавить'}
+          aria-expanded={addMenuOpen}
+          onClick={() => setAddMenuOpen(o => !o)}
+          className="fixed right-4 z-40 flex !h-14 !w-14 items-center justify-center !rounded-full !bg-[#e3b65c] !p-0 !text-[#0f1f24] shadow-2xl"
+          style={{ bottom: 'calc(20px + env(safe-area-inset-bottom, 0px))' }}
+        >
+          <svg
+            aria-hidden="true"
+            width="28"
+            height="28"
+            viewBox="0 0 24 24"
+            className={`!h-7 !w-7 shrink-0 transition-transform ${addMenuOpen ? 'rotate-45' : ''}`}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+          >
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </button>
+      )}
+
+      {/* Полноэкранный плеер */}
+      {full && track && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col overflow-y-auto bg-[#0f1f24] px-5 pt-4 text-[#e8f0ee]"
+          style={{ paddingBottom: 'calc(24px + env(safe-area-inset-bottom, 0px))' }}
+        >
+          <div className="mx-auto flex w-full max-w-md flex-1 flex-col">
+            <div className="mb-4 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                aria-label="Свернуть плеер"
+                onClick={() => setFull(false)}
+                className="flex !h-10 !w-10 shrink-0 items-center justify-center !rounded-full !bg-[#1d353c] !p-0 !text-white/85"
+              >
+                <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" className="!h-5 !w-5 shrink-0" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+              <span className="min-w-0 truncate text-xs font-medium text-white/55">{scopeLabel}</span>
+              <button
+                type="button"
+                aria-label={favs.includes(track.id) ? 'Убрать из избранного' : 'В избранное'}
+                onClick={() => toggleFav(track.id)}
+                className={`flex !h-10 !w-10 shrink-0 items-center justify-center !rounded-full !bg-[#1d353c] !p-0 ${
+                  favs.includes(track.id) ? '!text-rose-400' : '!text-white/75'
+                }`}
+              >
+                <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" className="!h-5 !w-5 shrink-0" fill={favs.includes(track.id) ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2">
+                  <path d="M12 21s-7-4.6-9.3-8.7C1 9.1 2.7 5 6.8 5c2.2 0 3.7 1.2 5.2 3 1.5-1.8 3-3 5.2-3 4.1 0 5.8 4.1 4.1 7.3C19 16.4 12 21 12 21Z" />
+                </svg>
+              </button>
+            </div>
+
+            <div className="my-auto flex w-full min-w-0 flex-col items-center gap-4">
+              {coverUrl ? (
+                <img src={coverUrl} alt="" className="aspect-square w-full max-w-[240px] rounded-3xl object-cover shadow-2xl" />
+              ) : (
+                <div
+                  aria-hidden="true"
+                  className="grid aspect-square w-full max-w-[240px] place-items-center rounded-3xl text-5xl font-bold text-white/80 shadow-2xl"
+                  style={{ background: colors[track.name.charCodeAt(0) % colors.length] }}
+                >
+                  {track.name[0]?.toUpperCase()}
+                </div>
+              )}
+
+              <div className="w-full min-w-0 text-center">
+                <h2 className="line-clamp-2 text-lg font-semibold leading-snug">{track.name}</h2>
+                <p className="mt-0.5 truncate text-xs text-white/55">{getArtist(track)}</p>
+              </div>
+
+              {status && <p role="status" className="w-full rounded-xl bg-amber-500/15 px-3 py-2 text-center text-xs text-amber-200">{status}</p>}
+
+              <div className="w-full">
+                <input
+                  type="range"
+                  aria-label="Позиция"
+                  className="w-full"
+                  min={0}
+                  max={isFinite(time[1]) ? time[1] : 0}
+                  step={0.5}
+                  value={isFinite(time[1]) && time[1] > 0 ? Math.min(time[0], time[1]) : 0}
+                  onChange={e => commitSeek(+e.target.value)}
+                />
+                <div className="mt-1 flex justify-between text-xs text-white/60">
+                  <span>{clock(time[0])}</span>
+                  <span>{isFinite(time[1]) ? clock(time[1]) : 'эфир'}</span>
+                </div>
+              </div>
+
+              {/* Строго ограниченный контейнер кнопок (рандом и повтор не выходят за рамки) */}
+              <div className="grid w-full max-w-full min-w-0 grid-cols-5 items-center gap-1.5 overflow-hidden">
+                <button
+                  type="button"
+                  aria-label="Вперемешку"
+                  aria-pressed={shuffle}
+                  onClick={() => setShuffle(!shuffle)}
+                  className={`mx-auto flex !h-11 !w-11 min-w-0 shrink-0 items-center justify-center !rounded-full !p-0 ${
+                    shuffle ? '!bg-[#e3b65c]/20 !text-[#e3b65c]' : '!bg-transparent !text-white/75'
+                  }`}
+                >
+                  <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" className="!h-5 !w-5 shrink-0" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M3 17h4l10-10h4" />
+                    <path d="M3 7h4l10 10h4" />
+                    <path d="m18 4 3 3-3 3" />
+                    <path d="m18 14 3 3-3 3" />
+                  </svg>
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="Назад"
+                  onClick={() => step(-1)}
+                  className="mx-auto flex !h-12 !w-12 min-w-0 shrink-0 items-center justify-center !rounded-full !bg-[#1d353c] !p-0 !text-white"
+                >
+                  <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" className="!h-5 !w-5 shrink-0" fill="currentColor">
+                    <path d="M19 4 9 12l10 8V4zM4.5 4H7v16H4.5V4z" />
+                  </svg>
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="Играть или пауза"
+                  onClick={toggle}
+                  className="mx-auto flex !h-14 !w-14 min-w-0 shrink-0 items-center justify-center !rounded-full !bg-[#e3b65c] !p-0 !text-[#0f1f24] shadow-lg"
+                >
+                  {playing ? (
+                    <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" className="!h-6 !w-6 shrink-0" fill="currentColor">
+                      <rect x="6" y="4" width="4.5" height="16" rx="1.2" />
+                      <rect x="13.5" y="4" width="4.5" height="16" rx="1.2" />
+                    </svg>
+                  ) : (
+                    <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" className="!h-6 !w-6 shrink-0 translate-x-[1.5px]" fill="currentColor">
+                      <path d="M6 4l15 8-15 8V4z" />
+                    </svg>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="Дальше"
+                  onClick={() => step(1)}
+                  className="mx-auto flex !h-12 !w-12 min-w-0 shrink-0 items-center justify-center !rounded-full !bg-[#1d353c] !p-0 !text-white"
+                >
+                  <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" className="!h-5 !w-5 shrink-0" fill="currentColor">
+                    <path d="M5 4l10 8-10 8V4zM17 4h2.5v16H17V4z" />
+                  </svg>
+                </button>
+
+                <button
+                  type="button"
+                  aria-label={repeat === 'one' ? 'Повтор одного трека' : repeat === 'all' ? 'Повтор раздела' : 'Повтор выключен'}
+                  aria-pressed={repeat !== 'off'}
+                  onClick={() => setRepeat(repeat === 'off' ? 'all' : repeat === 'all' ? 'one' : 'off')}
+                  className={`mx-auto flex !h-11 !w-11 min-w-0 shrink-0 items-center justify-center !rounded-full !p-0 ${
+                    repeat !== 'off' ? '!bg-[#e3b65c]/20 !text-[#e3b65c]' : '!bg-transparent !text-white/75'
+                  }`}
+                >
+                  <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" className="!h-5 !w-5 shrink-0" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="m17 2 4 4-4 4" />
+                    <path d="M3 11V9a3 3 0 0 1 3-3h15" />
+                    <path d="m7 22-4-4 4-4" />
+                    <path d="M21 13v2a3 3 0 0 1-3 3H3" />
+                    {repeat === 'one' && (
+                      <text x="12" y="15" textAnchor="middle" fill="currentColor" stroke="none" fontSize="8" fontWeight="bold">1</text>
+                    )}
+                  </svg>
+                </button>
+              </div>
+
+              <div className="flex w-full items-center justify-between gap-2 rounded-2xl bg-[#1d353c]/70 p-3">
+                <span className="text-xs text-white/65">Таймер сна</span>
+                <select
+                  value={sleep}
+                  onChange={e => setSleep(+e.target.value)}
+                  className="h-9 rounded-xl bg-[#0f1f24] px-3 text-xs text-[#e8f0ee]"
+                >
+                  {[0, 10, 20, 30, 60].map(m => (
+                    <option key={m} value={m}>{m ? `Сон: ${m} мин` : 'Выключен'}</option>
+                  ))}
+                </select>
+              </div>
+
+              <label className="block w-full text-xs text-white/65">
+                Громкость
+                <input
+                  type="range"
+                  className="mt-1 w-full"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={volume}
+                  onChange={e => setVolume(+e.target.value)}
+                />
               </label>
-              : <span className="min-w-0 flex-1 truncate">{t.name}</span>}
-            <label className="btn">Обложка<input hidden type="file" accept="image/*" onChange={e => { void setTrackCover(t.id, e.target.files?.[0]); e.target.value = ''; }} /></label>
-          </li>)}
-        </ul> : <p>Добавьте файл, чтобы настроить плейлисты и обложки.</p>}
-        {!selectedPlaylist && library.length > 0 && <p>Выберите плейлист, чтобы добавлять и удалять в нём треки.</p>}
-        <button onClick={() => playlistDlg.current?.close()}>Готово</button>
-      </div>
-    </dialog>
-  </main>;
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Меню «Прочее» (⋮) */}
+      {menuTrack && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60"
+          onClick={() => setMenuTrackId(null)}
+        >
+          <div
+            className="max-h-[85vh] w-full max-w-xl space-y-3 overflow-y-auto rounded-t-3xl bg-[#162a30] p-4 text-[#e8f0ee]"
+            style={{ paddingBottom: 'calc(20px + env(safe-area-inset-bottom, 0px))' }}
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="min-w-0 border-b border-white/10 pb-2.5">
+              <p className="truncate text-sm font-semibold">{menuTrack.name}</p>
+              <p className="truncate text-xs text-white/50">{menuTrack.url ? 'Поток' : menuTrack.video ? 'Видео' : 'Аудио'}</p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => toggleFav(menuTrack.id)}
+                className="flex !h-11 items-center justify-center !rounded-xl !bg-[#1d353c] !px-2 !py-0 !text-sm font-medium !text-[#e8f0ee]"
+              >
+                {favs.includes(menuTrack.id) ? 'Убрать из избранного' : 'В избранное'}
+              </button>
+              <label className="flex !h-11 cursor-pointer items-center justify-center rounded-xl bg-[#1d353c] px-2 text-sm font-medium text-[#e8f0ee]">
+                Обложка
+                <input
+                  hidden
+                  type="file"
+                  accept="image/*"
+                  onChange={e => { void setTrackCover(menuTrack.id, e.target.files?.[0]); e.target.value = ''; setMenuTrackId(null); }}
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2">
+              <label className="block text-xs text-white/60">
+                Название
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={menuTrack.name}
+                  onChange={e => renameTrack(menuTrack.id, e.target.value)}
+                  onBlur={e => {
+                    const trimmed = e.target.value.trim();
+                    if (trimmed !== menuTrack.name) renameTrack(menuTrack.id, trimmed || menuTrack.url || 'Без названия');
+                  }}
+                  placeholder="Название трека"
+                  className="mt-1 h-10 w-full rounded-xl bg-[#0f1f24] px-3 text-sm text-[#e8f0ee] placeholder:text-white/35"
+                />
+              </label>
+              <label className="block text-xs text-white/60">
+                Исполнитель
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={trackMeta[menuTrack.id]?.artist ?? ''}
+                  onChange={e => updateTrackMeta(menuTrack.id, 'artist', e.target.value)}
+                  placeholder="Неизвестный исполнитель"
+                  className="mt-1 h-10 w-full rounded-xl bg-[#0f1f24] px-3 text-sm text-[#e8f0ee] placeholder:text-white/35"
+                />
+              </label>
+              <label className="block text-xs text-white/60">
+                Альбом
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={trackMeta[menuTrack.id]?.album ?? ''}
+                  onChange={e => updateTrackMeta(menuTrack.id, 'album', e.target.value)}
+                  placeholder="Неизвестный альбом"
+                  className="mt-1 h-10 w-full rounded-xl bg-[#0f1f24] px-3 text-sm text-[#e8f0ee] placeholder:text-white/35"
+                />
+              </label>
+            </div>
+
+            {playlists.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-xs font-medium text-white/55">Плейлисты</p>
+                <div className="max-h-32 space-y-1 overflow-y-auto">
+                  {playlists.map(p => (
+                    <label key={p.id} className="flex h-10 cursor-pointer items-center gap-2.5 rounded-xl bg-[#0f1f24]/60 px-3 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={p.trackIds.includes(menuTrack.id)}
+                        onChange={e => togglePlaylistTrack(p.id, menuTrack.id, e.target.checked)}
+                        className="h-4 w-4 shrink-0 accent-[#e3b65c]"
+                      />
+                      <span className="truncate">{p.name}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => remove(menuTrack.id)}
+              className="flex !h-11 w-full items-center justify-center !rounded-xl !bg-rose-500/20 !py-0 !text-sm font-medium !text-rose-300"
+            >
+              Удалить трек
+            </button>
+            <button
+              type="button"
+              onClick={() => setMenuTrackId(null)}
+              className="flex !h-11 w-full items-center justify-center !rounded-xl !bg-white/10 !py-0 !text-sm font-medium !text-[#e8f0ee]"
+            >
+              Закрыть
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Диалог добавления ссылки */}
+      <dialog ref={linkDlg} className="w-[calc(100%-2rem)] max-w-sm rounded-2xl border border-white/10 bg-[#162a30] p-4 text-[#e8f0ee] backdrop:bg-black/60">
+        <form
+          method="dialog"
+          className="space-y-3"
+          onSubmit={e => {
+            e.preventDefault();
+            const form = e.currentTarget;
+            const data = new FormData(form);
+            const url = String(data.get('url') ?? '').trim();
+            const title = String(data.get('title') ?? '').trim();
+            if (!url) return;
+            const item: Track = { id: crypto.randomUUID(), name: title || url, url, video: /\.(mp4|webm|mkv)(\?|$)/i.test(url) };
+            setLibrary(items => [...items, item]);
+            setQueue(items => [...items, item]);
+            if (S.current.activePlaylist) {
+              setPlaylists(items => items.map(p => p.id === S.current.activePlaylist ? { ...p, trackIds: [...p.trackIds, item.id] } : p));
+            }
+            form.reset();
+            linkDlg.current?.close();
+          }}
+        >
+          <h2 className="text-base font-semibold">Добавить ссылку</h2>
+          <label className="block text-xs text-white/65">
+            Адрес потока
+            <input
+              name="url"
+              type="url"
+              required
+              placeholder="https://..."
+              className="mt-1 h-11 w-full rounded-xl bg-[#0f1f24] px-3 text-sm text-[#e8f0ee] placeholder:text-white/40"
+            />
+          </label>
+          <label className="block text-xs text-white/65">
+            Название (необязательно)
+            <input
+              name="title"
+              type="text"
+              maxLength={100}
+              className="mt-1 h-11 w-full rounded-xl bg-[#0f1f24] px-3 text-sm text-[#e8f0ee]"
+            />
+          </label>
+          <div className="flex gap-2">
+            <button type="submit" className="!h-11 flex-1 !rounded-xl !bg-[#e3b65c] !py-0 !text-sm font-semibold !text-[#0f1f24]">Добавить</button>
+            <button type="button" onClick={() => linkDlg.current?.close()} className="!h-11 flex-1 !rounded-xl !bg-white/10 !py-0 !text-sm font-medium !text-[#e8f0ee]">Отмена</button>
+          </div>
+        </form>
+      </dialog>
+
+      {/* Диалог плейлистов */}
+      <dialog ref={playlistDlg} className="max-h-[85vh] w-[calc(100%-2rem)] max-w-lg overflow-auto rounded-2xl border border-white/10 bg-[#162a30] p-4 text-[#e8f0ee] backdrop:bg-black/60">
+        <div className="space-y-3">
+          <h2 className="text-lg font-semibold">Плейлисты</h2>
+          <form
+            className="flex gap-2"
+            onSubmit={e => {
+              e.preventDefault();
+              const form = e.currentTarget;
+              const name = new FormData(form).get('playlistName');
+              if (typeof name === 'string') createPlaylist(name);
+              form.reset();
+            }}
+          >
+            <label className="min-w-0 flex-1 text-xs text-white/65">
+              Новый плейлист
+              <input name="playlistName" type="text" maxLength={80} required className="mt-1 h-10 w-full rounded-xl bg-[#0f1f24] px-3 text-sm text-[#e8f0ee]" />
+            </label>
+            <button type="submit" className="!h-10 shrink-0 self-end !rounded-xl !bg-[#e3b65c] !px-4 !py-0 !text-sm font-semibold !text-[#0f1f24]">Создать</button>
+          </form>
+          <label className="block text-xs text-white/65">
+            Редактировать
+            <select value={activePlaylist} onChange={e => selectPlaylist(e.target.value)} className="mt-1 h-10 w-full rounded-xl bg-[#0f1f24] px-3 text-sm text-[#e8f0ee]">
+              <option value="">Выберите плейлист</option>
+              {playlists.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+          </label>
+          {selectedPlaylist && (
+            <button
+              type="button"
+              onClick={() => deletePlaylist(selectedPlaylist.id)}
+              className="!h-10 w-full !rounded-xl !bg-rose-500/20 !py-0 !text-sm font-medium !text-rose-300"
+            >
+              Удалить плейлист «{selectedPlaylist.name}»
+            </button>
+          )}
+          {library.length > 0 ? (
+            <ul className="max-h-64 space-y-2 overflow-auto">
+              {library.map(t => (
+                <li key={t.id} className="flex flex-wrap items-center gap-2 border-b border-white/10 py-2">
+                  {selectedPlaylist ? (
+                    <label className="flex min-w-0 flex-1 items-center gap-2">
+                      <input type="checkbox" checked={selectedPlaylist.trackIds.includes(t.id)} onChange={e => togglePlaylistTrack(selectedPlaylist.id, t.id, e.target.checked)} className="h-4 w-4 shrink-0 accent-[#e3b65c]" />
+                      <span className="truncate text-sm">{t.name}</span>
+                    </label>
+                  ) : (
+                    <span className="min-w-0 flex-1 truncate text-sm">{t.name}</span>
+                  )}
+                  <label className="cursor-pointer rounded-lg bg-[#1d353c] px-3 py-1.5 text-xs font-medium text-[#e8f0ee]">
+                    Обложка
+                    <input hidden type="file" accept="image/*" onChange={e => { void setTrackCover(t.id, e.target.files?.[0]); e.target.value = ''; }} />
+                  </label>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-sm text-white/50">Добавьте файл, чтобы настроить плейлисты и обложки.</p>
+          )}
+          {!selectedPlaylist && library.length > 0 && <p className="text-xs text-white/55">Выберите плейлист, чтобы добавлять и удалять в нём треки.</p>}
+          <button type="button" onClick={() => playlistDlg.current?.close()} className="!h-10 w-full !rounded-xl !bg-white/10 !py-0 !text-sm font-medium !text-[#e8f0ee]">Готово</button>
+        </div>
+      </dialog>
+    </main>
+  );
 }
