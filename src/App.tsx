@@ -61,6 +61,76 @@ function tracksFor(video: HTMLVideoElement | null) {
   return tracks && typeof tracks.length === 'number' ? tracks : undefined;
 }
 
+const SAWT_DEFAULT_COVER_BG = 'linear-gradient(135deg, #d7f0dc 0%, #b5ddc0 100%)';
+
+function SawtRecordCover() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 100 100"
+      className="block h-full w-full"
+      preserveAspectRatio="xMidYMid slice"
+    >
+      <circle cx="92" cy="92" r="76" fill="#123c2d" />
+      <circle cx="92" cy="92" r="74.5" fill="none" stroke="#1e5943" strokeWidth="1.5" opacity="0.7" />
+      <circle cx="92" cy="92" r="66" fill="none" stroke="#0a241b" strokeWidth="1.2" opacity="0.7" />
+      <circle cx="92" cy="92" r="59" fill="none" stroke="#1f5843" strokeWidth="1" opacity="0.55" />
+      <circle cx="92" cy="92" r="52" fill="none" stroke="#0a241b" strokeWidth="1.2" opacity="0.65" />
+      <circle cx="92" cy="92" r="45" fill="none" stroke="#1f5843" strokeWidth="1" opacity="0.5" />
+      <circle cx="92" cy="92" r="38" fill="none" stroke="#0a241b" strokeWidth="1.1" opacity="0.6" />
+      <path d="M 39.8 78 A 54 54 0 0 1 78 39.8" fill="none" stroke="#d7f0dc" strokeWidth="3.5" strokeLinecap="round" opacity="0.14" />
+      <path d="M 52.1 73.4 A 44 44 0 0 1 73.4 52.1" fill="none" stroke="#d7f0dc" strokeWidth="2" strokeLinecap="round" opacity="0.1" />
+      <circle cx="92" cy="92" r="25" fill="#0d2f23" stroke="#9fd0ad" strokeWidth="1.4" strokeOpacity="0.6" />
+      <circle cx="92" cy="92" r="5" fill="#c0e2c8" />
+    </svg>
+  );
+}
+
+function TrackThumb({
+  id,
+  revision,
+  className = 'h-12 w-12 rounded-xl',
+}: {
+  id: string;
+  revision: number;
+  className?: string;
+  iconClassName?: string;
+}) {
+  const [src, setSrc] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    let url = '';
+    setSrc('');
+    getCover(id)
+      .then(blob => {
+        if (!cancelled && blob) {
+          url = URL.createObjectURL(blob);
+          setSrc(url);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [id, revision]);
+
+  if (src) {
+    return <img src={src} alt="" className={`${className} shrink-0 object-cover`} />;
+  }
+
+  return (
+    <span
+      aria-hidden="true"
+      className={`${className} block shrink-0 overflow-hidden`}
+      style={{ background: SAWT_DEFAULT_COVER_BG }}
+    >
+      <SawtRecordCover />
+    </span>
+  );
+}
+
 export default function App() {
   const [queue, setQueue] = useState<Track[]>(() => load('queue', []));
   const [library, setLibrary] = useState<Track[]>(() => load('library', load('queue', [])));
@@ -857,17 +927,40 @@ export default function App() {
   }
 
   async function setTrackCover(id: string, file?: File) {
-    if (!file) return;
-    if (!file.type.startsWith('image/')) {
+    if (!file) return false;
+    const extMatch = file.name.toLowerCase().match(/\.(png|jpe?g|webp|gif|bmp|avif|heic|heif)$/);
+    const mimeByExt: Record<string, string> = {
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      webp: 'image/webp',
+      gif: 'image/gif',
+      bmp: 'image/bmp',
+      avif: 'image/avif',
+      heic: 'image/heic',
+      heif: 'image/heif',
+    };
+    const rawType = file.type?.trim() || '';
+    if (!rawType.startsWith('image/') && !extMatch) {
       setStatus('Выберите файл изображения для обложки.');
-      return;
+      return false;
     }
+    const mime = rawType.startsWith('image/')
+      ? rawType
+      : (extMatch ? mimeByExt[extMatch[1]] : 'image/png');
     try {
-      await putCover(id, file);
-      if (id === S.current.cur) setCoverRevision(value => value + 1);
+      const bytes = await file.arrayBuffer();
+      if (!bytes.byteLength) {
+        setStatus('Файл обложки пустой.');
+        return false;
+      }
+      await putCover(id, new Blob([bytes], { type: mime }));
+      setCoverRevision(value => value + 1);
       setStatus('');
-    } catch {
-      setStatus('Не удалось сохранить обложку.');
+      return true;
+    } catch (error) {
+      setStatus(`Не удалось сохранить обложку: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
     }
   }
 
@@ -1420,13 +1513,7 @@ export default function App() {
                 onClick={() => playFrom(sectionIds, t.id)}
                 className={`flex cursor-pointer items-center gap-3 rounded-2xl px-2 py-2 ${t.id === cur ? 'bg-[#1d353c]' : ''}`}
               >
-                <span
-                  aria-hidden="true"
-                  className="grid h-12 w-12 shrink-0 place-items-center rounded-lg text-lg font-bold text-white/85"
-                  style={{ background: colors[t.name.charCodeAt(0) % colors.length] }}
-                >
-                  {t.name[0]?.toUpperCase()}
-                </span>
+                <TrackThumb id={t.id} revision={coverRevision} className="grid h-12 w-12 shrink-0 place-items-center rounded-lg" />
                 <div className="min-w-0 flex-1">
                   <p className={`truncate text-sm font-medium ${t.id === cur ? 'text-[#e3b65c]' : 'text-[#e8f0ee]'}`}>{t.name}</p>
                   <p className="flex items-center gap-1.5 truncate text-xs text-white/50">
@@ -1516,11 +1603,9 @@ export default function App() {
             ) : (
               <span
                 aria-hidden="true"
-                className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-sm font-bold text-white/85"
-                style={{ background: colors[track.name.charCodeAt(0) % colors.length] }}
-              >
-                {track.name[0]?.toUpperCase()}
-              </span>
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-sm font-bold text-white/85 overflow-hidden"
+                style={{ background: SAWT_DEFAULT_COVER_BG }}
+              ><SawtRecordCover /></span>
             )}
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm font-semibold">{track.name}</p>
@@ -1648,11 +1733,9 @@ export default function App() {
               ) : (
                 <div
                   aria-hidden="true"
-                  className="grid aspect-square w-full max-w-[240px] place-items-center rounded-3xl text-5xl font-bold text-white/80 shadow-2xl"
-                  style={{ background: colors[track.name.charCodeAt(0) % colors.length] }}
-                >
-                  {track.name[0]?.toUpperCase()}
-                </div>
+                  className="grid aspect-square w-full max-w-[240px] place-items-center rounded-3xl text-5xl font-bold text-white/80 shadow-2xl overflow-hidden"
+                  style={{ background: SAWT_DEFAULT_COVER_BG }}
+                ><SawtRecordCover /></div>
               )}
 
               <div className="w-full min-w-0 text-center">
@@ -1807,7 +1890,7 @@ export default function App() {
                   hidden
                   type="file"
                   accept="image/*"
-                  onChange={e => { void setTrackCover(menuTrack.id, e.target.files?.[0]); e.target.value = ''; setMenuTrackId(null); }}
+                  onChange={e => { const input = e.currentTarget; const file = input.files?.[0]; const targetId = menuTrack.id; if (!file) return; void setTrackCover(targetId, file).finally(() => { input.value = ''; setMenuTrackId(null); }); }}
                 />
               </label>
             </div>
@@ -1988,7 +2071,7 @@ export default function App() {
                   )}
                   <label className="cursor-pointer rounded-lg bg-[#1d353c] px-3 py-1.5 text-xs font-medium text-[#e8f0ee]">
                     Обложка
-                    <input hidden type="file" accept="image/*" onChange={e => { void setTrackCover(t.id, e.target.files?.[0]); e.target.value = ''; }} />
+                    <input hidden type="file" accept="image/*" onChange={e => { const input = e.currentTarget; const file = input.files?.[0]; if (!file) return; void setTrackCover(t.id, file).finally(() => { input.value = ''; }); }} />
                   </label>
                 </li>
               ))}

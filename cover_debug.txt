@@ -1,0 +1,210 @@
+﻿=== src\App.tsx (обложки) ===
+
+  src\App.tsx:82:  const [coverUrl, setCoverUrl] = useState('');
+  src\App.tsx:83:  const [coverType, setCoverType] = useState('image/png');
+> src\App.tsx:84:  const [coverRevision, setCoverRevision] = useState(0);
+  src\App.tsx:85:  const [, setAudioTrackOptions] = useState<{ index: number; label: string }[]>([]);
+  src\App.tsx:86:  const [, setSelectedAudioTrack] = useState('-1');
+  src\App.tsx:87:  const a = useRef<HTMLAudioElement>(null), d = useRef<HTMLAudioElement>(null), v = useRef<HTMLVideoElement>(null);
+  src\App.tsx:88:  const act = useRef<HTMLMediaElement | null>(null), urls = useRef(new Map<string, string>()), token = useRef(0);
+  src\App.tsx:89:  const positionReady = useRef(false), playIntent = useRef(false);
+  src\App.tsx:90:  const pauseOrigin = useRef<string | null>(null), backgroundPauseRetry = useRef(false);
+  src\App.tsx:91:  const backgroundDirectSwitch = useRef(false);
+  src\App.tsx:92:  const pendingNotificationControl = useRef<'play' | 'pause' | null>(null);
+  src\App.tsx:93:  const nativeHandoff = useRef(false), nativeHandoffElement = useRef<HTMLMediaElement | null>(null);
+  src\App.tsx:94:  const nativeHandoffTrack = useRef(''), nativeTransferToken = useRef(0);
+  src\App.tsx:95:  const nativeLoadPending = useRef(false);
+  src\App.tsx:96:  const nativeCacheWait = useRef<{ id: string; selection: number; el: HTMLMediaElement } | null>(null);
+  src\App.tsx:120:    setDiagnostics(current => ({
+  src\App.tsx:121:      ...current,
+> src\App.tsx:122:      shutter: `${action.toUpperCase()} → ${mediaName(el)}: ${result} · ${timeLabel}`,
+  src\App.tsx:123:    }));
+  src\App.tsx:124:  };
+  src\App.tsx:125:  const requestNotificationPermission = () => {
+  src\App.tsx:126:    if (!isAndroidApp || notificationPermissionRequested.current) return;
+  src\App.tsx:127:    notificationPermissionRequested.current = true;
+  src\App.tsx:128:    nativeMediaPlayback.requestNotificationPermission().then(({ granted }) => {
+  src\App.tsx:129:      if (!granted) setStatus('Разрешите Sawt показывать уведомления, чтобы плеер был виден в шторке.');
+  src\App.tsx:130:    }).catch(() => {
+  src\App.tsx:131:      notificationPermissionRequested.current = false;
+  src\App.tsx:132:      setStatus('Не удалось запросить разрешение на уведомления.');
+  src\App.tsx:133:    });
+  src\App.tsx:134:  };
+  src\App.tsx:857:  }
+  src\App.tsx:858:
+> src\App.tsx:859:  async function setTrackCover(id: string, file?: File) {
+  src\App.tsx:860:    if (!file) return;
+  src\App.tsx:861:    if (!file.type.startsWith('image/')) {
+  src\App.tsx:862:      setStatus('Выберите файл изображения для обложки.');
+  src\App.tsx:863:      return;
+  src\App.tsx:864:    }
+  src\App.tsx:865:    try {
+> src\App.tsx:866:      await putCover(id, file);
+> src\App.tsx:867:      if (id === S.current.cur) setCoverRevision(value => value + 1);
+  src\App.tsx:868:      setStatus('');
+  src\App.tsx:869:    } catch {
+  src\App.tsx:870:      setStatus('Не удалось сохранить обложку.');
+  src\App.tsx:871:    }
+  src\App.tsx:872:  }
+  src\App.tsx:873:
+  src\App.tsx:874:  useEffect(() => {
+  src\App.tsx:875:    const els = [a.current!, d.current!, v.current!];
+  src\App.tsx:876:    const on = (e: Event) => {
+  src\App.tsx:877:      const el = e.target as HTMLMediaElement;
+  src\App.tsx:878:      if (el !== act.current) return;
+  src\App.tsx:879:      if (e.type === 'ended') {
+  src\App.tsx:1134:    setCoverUrl('');
+  src\App.tsx:1135:    setCoverType('image/png');
+> src\App.tsx:1136:    if (cur) getCover(cur).then(blob => {
+  src\App.tsx:1137:      if (!cancelled && blob) {
+  src\App.tsx:1138:        url = URL.createObjectURL(blob);
+  src\App.tsx:1139:        setCoverUrl(url);
+  src\App.tsx:1140:        setCoverType(blob.type || 'image/png');
+  src\App.tsx:1141:      }
+  src\App.tsx:1142:    }).catch(() => { if (!cancelled) setStatus('Не удалось загрузить обложку.'); });
+  src\App.tsx:1143:    return () => {
+  src\App.tsx:1144:      cancelled = true;
+  src\App.tsx:1145:      if (url) URL.revokeObjectURL(url);
+  src\App.tsx:1146:    };
+> src\App.tsx:1147:  }, [cur, coverRevision]);
+  src\App.tsx:1148:  useEffect(() => {
+  src\App.tsx:1149:    const t = queue.find(x => x.id === cur);
+  src\App.tsx:1150:    if (t && 'mediaSession' in navigator) {
+  src\App.tsx:1151:      navigator.mediaSession.metadata = new MediaMetadata({
+  src\App.tsx:1152:        title: t.name,
+  src\App.tsx:1153:        artist: 'Sawt',
+  src\App.tsx:1154:        artwork: [{ src: coverUrl || '/icon-512.png', sizes: '512x512', type: coverUrl ? coverType : 'image/png' }],
+  src\App.tsx:1155:      });
+  src\App.tsx:1156:    }
+  src\App.tsx:1157:  }, [cur, queue, coverUrl, coverType]);
+  src\App.tsx:1158:  useEffect(() => () => { if (subs) URL.revokeObjectURL(subs); }, [subs]);
+  src\App.tsx:1159:  useEffect(() => {
+  src\App.tsx:1426:                  style={{ background: colors[t.name.charCodeAt(0) % colors.length] }}
+  src\App.tsx:1427:                >
+> src\App.tsx:1428:                  {t.name[0]?.toUpperCase()}
+  src\App.tsx:1429:                </span>
+  src\App.tsx:1430:                <div className="min-w-0 flex-1">
+  src\App.tsx:1431:                  <p className={`truncate text-sm font-medium ${t.id === cur ? 'text-[#e3b65c]' : 'text-[#e8f0ee]'}`}>{t.name}</p>
+  src\App.tsx:1432:                  <p className="flex items-center gap-1.5 truncate text-xs text-white/50">
+  src\App.tsx:1433:                    <span className="truncate">{t.url ? 'Поток' : t.video ? 'Видео' : getArtist(t)}</span>
+  src\App.tsx:1434:                    {favs.includes(t.id) && (
+  src\App.tsx:1435:                      <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" className="!h-3 !w-3 shrink-0 text-rose-400" fill="currentColor">
+  src\App.tsx:1436:                        <path d="M12 21s-7-4.6-9.3-8.7C1 9.1 2.7 5 6.8 5c2.2 0 3.7 1.2 5.2 3 1.5-1.8 3-3 5.2-3 4.1 0 5.8 4.1 4.1 7.3C19 16.4 12 21 12 21Z" />
+  src\App.tsx:1437:                      </svg>
+  src\App.tsx:1438:                    )}
+  src\App.tsx:1439:                  </p>
+  src\App.tsx:1440:                </div>
+  src\App.tsx:1520:                style={{ background: colors[track.name.charCodeAt(0) % colors.length] }}
+  src\App.tsx:1521:              >
+> src\App.tsx:1522:                {track.name[0]?.toUpperCase()}
+  src\App.tsx:1523:              </span>
+  src\App.tsx:1524:            )}
+  src\App.tsx:1525:            <div className="min-w-0 flex-1">
+  src\App.tsx:1526:              <p className="truncate text-sm font-semibold">{track.name}</p>
+  src\App.tsx:1527:              <p className="truncate text-[11px] text-white/55">
+  src\App.tsx:1528:                {clock(time[0])} / {isFinite(time[1]) ? clock(time[1]) : 'эфир'}
+  src\App.tsx:1529:              </p>
+  src\App.tsx:1530:            </div>
+  src\App.tsx:1531:            <button
+  src\App.tsx:1532:              type="button"
+  src\App.tsx:1533:              aria-label="Играть или пауза"
+  src\App.tsx:1534:              onClick={e => { e.stopPropagation(); toggle(); }}
+  src\App.tsx:1652:                  style={{ background: colors[track.name.charCodeAt(0) % colors.length] }}
+  src\App.tsx:1653:                >
+> src\App.tsx:1654:                  {track.name[0]?.toUpperCase()}
+  src\App.tsx:1655:                </div>
+  src\App.tsx:1656:              )}
+  src\App.tsx:1657:
+  src\App.tsx:1658:              <div className="w-full min-w-0 text-center">
+  src\App.tsx:1659:                <h2 className="line-clamp-2 text-lg font-semibold leading-snug">{track.name}</h2>
+  src\App.tsx:1660:                <p className="mt-0.5 truncate text-xs text-white/55">{getArtist(track)}</p>
+  src\App.tsx:1661:              </div>
+  src\App.tsx:1662:
+  src\App.tsx:1663:              {status && <p role="status" className="w-full rounded-xl bg-amber-500/15 px-3 py-2 text-center text-xs text-amber-200">{status}</p>}
+  src\App.tsx:1664:
+  src\App.tsx:1665:              <div className="w-full">
+  src\App.tsx:1666:                <input
+  src\App.tsx:1803:              </button>
+  src\App.tsx:1804:              <label className="flex !h-11 cursor-pointer items-center justify-center rounded-xl bg-[#1d353c] px-2 text-sm font-medium text-[#e8f0ee]">
+> src\App.tsx:1805:                Обложка
+  src\App.tsx:1806:                <input
+  src\App.tsx:1807:                  hidden
+  src\App.tsx:1808:                  type="file"
+> src\App.tsx:1809:                  accept="image/*"
+> src\App.tsx:1810:                  onChange={e => { void setTrackCover(menuTrack.id, e.target.files?.[0]); e.target.value = ''; setMenuTrackId(null); }}
+  src\App.tsx:1811:                />
+  src\App.tsx:1812:              </label>
+  src\App.tsx:1813:            </div>
+  src\App.tsx:1814:
+  src\App.tsx:1815:            <div className="grid grid-cols-1 gap-2">
+  src\App.tsx:1816:              <label className="block text-xs text-white/60">
+  src\App.tsx:1817:                Название
+  src\App.tsx:1818:                <input
+  src\App.tsx:1819:                  type="text"
+  src\App.tsx:1820:                  maxLength={120}
+  src\App.tsx:1821:                  value={menuTrack.name}
+  src\App.tsx:1822:                  onChange={e => renameTrack(menuTrack.id, e.target.value)}
+  src\App.tsx:1988:                  )}
+  src\App.tsx:1989:                  <label className="cursor-pointer rounded-lg bg-[#1d353c] px-3 py-1.5 text-xs font-medium text-[#e8f0ee]">
+> src\App.tsx:1990:                    Обложка
+> src\App.tsx:1991:                    <input hidden type="file" accept="image/*" onChange={e => { void setTrackCover(t.id, e.target.files?.[0]); e.target.value = ''; }} />
+  src\App.tsx:1992:                  </label>
+  src\App.tsx:1993:                </li>
+  src\App.tsx:1994:              ))}
+  src\App.tsx:1995:            </ul>
+  src\App.tsx:1996:          ) : (
+  src\App.tsx:1997:            <p className="text-sm text-white/50">Добавьте файл, чтобы настроить плейлисты и обложки.</p>
+  src\App.tsx:1998:          )}
+  src\App.tsx:1999:          {!selectedPlaylist && library.length > 0 && <p className="text-xs text-white/55">Выберите плейлист, чтобы добавлять и удалять в нём треки.</p>}
+  src\App.tsx:2000:          <button type="button" onClick={() => playlistDlg.current?.close()} className="!h-10 w-full !rounded-xl !bg-white/10 !py-0 !text-sm font-medium !text-[#e8f0ee]">Готово</button>
+  src\App.tsx:2001:        </div>
+  src\App.tsx:2002:      </dialog>
+  src\App.tsx:2003:    </main>
+
+
+
+
+=== src\storage.ts ===
+export type Track = { id: string; name: string; video: boolean; url?: string };
+export function load<T>(k: string, d: T): T {
+  try { const v = localStorage.getItem('sawt:' + k); return v ? JSON.parse(v) : d; } catch { return d; }
+}
+export function save(k: string, v: unknown) { try { localStorage.setItem('sawt:' + k, JSON.stringify(v)); } catch { /* память недоступна */ } }
+let db: Promise<IDBDatabase> | undefined;
+function open() {
+  return db ??= new Promise((ok, no) => {
+    const r = indexedDB.open('sawt', 2);
+    r.onupgradeneeded = () => {
+      if (!r.result.objectStoreNames.contains('files')) r.result.createObjectStore('files');
+      if (!r.result.objectStoreNames.contains('covers')) r.result.createObjectStore('covers');
+    };
+    r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+  });
+}
+async function run<T>(mode: IDBTransactionMode, f: (s: IDBObjectStore) => IDBRequest<T>, store = 'files') {
+  const tx = (await open()).transaction(store, mode), r = f(tx.objectStore(store));
+  return new Promise<T>((ok, no) => { tx.oncomplete = () => ok(r.result); tx.onabort = () => no(tx.error); });
+}
+export const getFile = (id: string) => run<Blob | undefined>('readonly', s => s.get(id));
+export const delFile = (id: string) => run('readwrite', s => s.delete(id));
+export const getCover = (id: string) => run<Blob | undefined>('readonly', s => s.get(id), 'covers');
+export const putCover = (id: string, cover: Blob) => run('readwrite', s => s.put(cover, id), 'covers');
+export const delCover = (id: string) => run('readwrite', s => s.delete(id), 'covers');
+export async function delFiles(ids: string[]) {
+  const database = await open();
+  const tx = database.transaction(['files', 'covers'], 'readwrite');
+  ids.forEach(id => {
+    tx.objectStore('files').delete(id);
+    tx.objectStore('covers').delete(id);
+  });
+  return new Promise<void>((ok, no) => {
+    tx.oncomplete = () => ok();
+    tx.onabort = () => no(tx.error);
+    tx.onerror = () => no(tx.error);
+  });
+}
+export async function putFile(id: string, f: Blob) {
+  const e = await navigator.storage?.estimate?.();
+  if (e?.quota && f.size > (e.quota - (e.usage ?? 0)) * 0.8) throw new Error('quota');
+  await run('readwrite', s => s.put(f, id));
+}
