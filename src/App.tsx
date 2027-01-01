@@ -1277,12 +1277,25 @@ export default function App() {
   useEffect(() => {
     if (!sleep) return;
     const end = Date.now() + sleep * 60000;
+    let lastFadeSecond = -1;
     const id = setInterval(() => {
       const left = (end - Date.now()) / 1000, el = act.current;
-      if (el && left < 5) el.volume = S.current.volume * Math.max(0, left / 5);
+      const native = isAndroidApp && nativeHandoff.current;
+      if (left < 5 && left > 0) {
+        const fadeSecond = Math.ceil(left);
+        if (native && fadeSecond !== lastFadeSecond) {
+          lastFadeSecond = fadeSecond;
+          void nativeMediaPlayback.setVolume({ volume: S.current.volume * left / 5 });
+        } else if (!native && el) {
+          el.volume = S.current.volume * left / 5;
+        }
+      }
       if (left <= 0) {
-        if (nativeHandoff.current) pauseByUser('таймер сна');
-        if (el) {
+        clearInterval(id);
+        if (native) {
+          pauseByUser('таймер сна');
+          void nativeMediaPlayback.setVolume({ volume: S.current.volume });
+        } else if (el) {
           if (!el.paused) {
             pauseOrigin.current = 'таймер сна';
             el.pause();
@@ -1292,7 +1305,13 @@ export default function App() {
         setSleep(0);
       }
     }, 200);
-    return () => { clearInterval(id); if (act.current) act.current.volume = S.current.volume; };
+    return () => {
+      clearInterval(id);
+      if (act.current) act.current.volume = S.current.volume;
+      if (isAndroidApp && nativeHandoff.current) {
+        void nativeMediaPlayback.setVolume({ volume: S.current.volume });
+      }
+    };
   }, [sleep]);
 
   const track = queue.find(x => x.id === cur);
